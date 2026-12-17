@@ -1,60 +1,80 @@
 # 华为 MatePad 11 2021（DBY-W09）Windows 11 ARM64 安装教程
 
-本文档整理自本仓库当前的驱动结构与部署脚本，帮助你了解从零部署到复现当前进度的完整流程。**当前仓库仍属实验性移植成果，并非一键“开箱即用”整合包**，请务必先做好备份。
+本教程面向 **华为 MatePad 11 2021（`DBY-W09`，SM8250 Kona）**，按从准备到验收的顺序说明如何配合本仓库与 [matepad11-dby-w09-uefi](https://github.com/hhdy/matepad11-dby-w09-uefi) 部署 Windows 11 ARM64。
+
+> 与小米平板 5 Pro（`elish`）等成熟一键装机包不同，本仓库目前**不提供** `auto_*.cmd` 全自动 PE 注入、`unattend.xml` 无人值守应答及专有厂商固件，部分步骤需要手动完成。
 
 ---
 
-## 一、前置条件与风险提醒
+## 第一部分：准备工作与环境要求
 
-1. **硬件确认**：实测验证机型为 **华为 MatePad 11 2021（`DBY-W09`，SM8250 Kona，12 GB RAM，`NT36523` 面板）**。其他内存容量（6 GB / 8 GB）或不同批次面板直接刷入 UEFI 可能存在内存表或显示兼容性风险。
-2. **恢复环境**：刷写前请确保能够随时进入第三方 Recovery 或 Fastboot，并完整备份原机 `boot` 分区。
-3. **Windows 环境**：平板端需已安装 **Windows 11 ARM64**，并提前准备一台可连接平板的电脑（ADB / Fastboot / SSH）。
-4. **专有固件（需自行准备）**：出于合规与安全原因，本仓库**不包含**厂商专有固件（如 `dby-audio` 的 `vendor_fw/`、`dby-sensors` 的 `dsp.img`）及高通 `qcpep.sys` 等依赖，需要从你自己的平板原厂分区提取，或参考相关开源项目自行配齐。
+1. **设备与前提**
+   - 实测机型：**华为 MatePad 11 2021（`DBY-W09`，12 GB RAM，`NT36523` 2560×1600 @ 120 Hz）**。6 GB / 8 GB 版本直接刷入 `r79-slate-3fb` 前请自行确认内存保留表兼容性。
+   - 平板需已解锁 Bootloader，并保留可正常使用的第三方 Recovery / Fastboot 恢复环境。
+   - 准备一台电脑用于连接平板（Fastboot / ADB / SSH）、校验镜像与解压驱动包。
+2. **需要自行准备的文件**
+   - **Windows 11 ARM64** 安装镜像（`.esd` / `.wim`）。
+   - **配套发布包**（从本仓库 [Releases](https://github.com/hhdy/matepad11-dby-w09-woa-drivers/releases) 下载）：
+     - `dby-gpu-v2-full-20261217.zip`
+     - `dby-peripheral-drivers-v29-20261217.zip`
+   - **UEFI 镜像**（从 [r79-slate-3fb](https://github.com/hhdy/matepad11-dby-w09-uefi/releases/tag/r79-slate-3fb) 下载）：
+     - `Mu-dby_w09.r79-slate-3fb.img` 与 `.sha256` 校验文件
+   - **原厂专有固件与基础依赖（仓库未包含）**：需自行从平板原厂分区提取并按驱动要求放置，例如 ADSP 音频固件（`adsp.*`）、SLPI/DSP 传感器固件（`dsp.img`）及高通平台相关基础驱动（如 `qcpep.sys`）。
+3. **如打算自行编译驱动（可选）**
+   - Windows 电脑需安装 Visual Studio + WDK（含 ARM64 编译组件）；如直接用 Release 预编译包可跳过编译，但仍需确保系统信任对应测试签名证书。
 
 ---
 
-## 二、刷写 UEFI（`r79-slate-3fb`）
+## 第二部分：分区、部署系统镜像与刷写 UEFI
 
-1. 前往配套 UEFI 仓库下载最新镜像与校验文件：
-   - 仓库：[hhdy/matepad11-dby-w09-uefi](https://github.com/hhdy/matepad11-dby-w09-uefi)
-   - Release：[r79-slate-3fb](https://github.com/hhdy/matepad11-dby-w09-uefi/releases/tag/r79-slate-3fb)
-2. 校验 `Mu-dby_w09.r79-slate-3fb.img` 的 SHA-256 是否为：
+### 1. 分区与释放 Windows 11 ARM64 镜像
+
+- 建议规划 **ESP 分区 1 GB–2 GB**（FAT32），**Windows 系统分区 40 GB 以上**（NTFS）。
+- 操作前请先确认平板实际的分区设备号（切勿照抄其他机型的 `/dev/sdaXX` 编号），并提前备份重要数据。
+- 在 Linux / Recovery 环境可使用 `wimlib-imagex`，或在 WinPE 下使用 `dism /Apply-Image` 将 Windows 11 ARM64 镜像释放到目标 NTFS 分区；随后将系统 `Windows\Boot\EFI\` 下的引导文件复制到 ESP 分区以建立 UEFI 启动项。
+
+### 2. 校验并刷写 UEFI 镜像
+
+1. 核对 `Mu-dby_w09.r79-slate-3fb.img` 的 SHA-256 校验值：
    ```text
    1EAF64EE6F04A856F5D8E2CCBEF87EA3512236B1F572F4751F505C8888E7A84C
    ```
-3. 备份当前 `boot` 分区后，在 Fastboot / Recovery 下将其刷入对应启动槽位。该镜像在 `r77-slate` 基础上仅对外层 `Sec` 区域做了三缓冲非阻塞扫描输出（`Display FB2` `0x9B000000` / `0x01000000`）补丁。
+2. **先备份原机 `boot` 分区**，确认备份文件可读取且大小正常。
+3. 在 Fastboot 或 Recovery 下将 `Mu-dby_w09.r79-slate-3fb.img` 刷入对应的启动槽位。该版本基于 `r77-slate` 仅修改外层 `Sec` 区域以启用三缓冲非阻塞扫描输出（`0x9B000000` / `0x01000000`），保留内层 `FV_IMAGE` 与原厂 DTB。
 
 ---
 
-## 三、开启 Windows 测试签名
+## 第三部分：引导参数与测试签名
 
-本仓库内的 `.sys` 驱动均为自签或测试签名驱动，进入 Windows 11 ARM64 后请以管理员权限打开终端执行：
+由于仓库中的 `.sys` 驱动均为测试/自签名驱动，首次成功进入 Windows 11 ARM64（或在 WinPE 下用 `bcdedit /store <ESP路径>\EFI\Microsoft\Boot\BCD` 离线修改）后，需开启测试签名模式：
 
 ```cmd
 bcdedit /set testsigning on
 ```
 
-重启一次使测试签名模式生效。如果你使用自己编译的驱动，请同时将自己的测试证书导入受信任的根证书颁发机构；若直接使用预编译包，系统需信任对应签名证书（否则可能加载失败或提示签名错误）。
+如排查早期启动蓝屏或驱动加载问题，也可按需开启启动日志与容错策略：
+
+```cmd
+bcdedit /set bootlog yes
+bcdedit /set bootstatuspolicy ignoreallfailures
+```
+
+> 完成后请重启一次使 `testsigning on` 生效；若系统仍提示签名验证失败，需将对应签名证书导入受信任的根证书颁发机构（或使用自己的测试证书重新签名驱动与 `.cat`）。
 
 ---
 
-## 四、下载发布包
+## 第四部分：安装 DBY-W09 驱动与硬解组件
 
-从本仓库 **[Releases](https://github.com/hhdy/matepad11-dby-w09-woa-drivers/releases)** 下载两个压缩包并解压到本地目录（例如 `C:\dby_pkg\`）：
+将两个 Release 压缩包解压至平板本地目录（下文以 `C:\dby_pkg\` 为例）。
 
-- `dby-gpu-v2-full-20261217.zip`：GPU v2 完整用户态动态库（ARM64 / x64 / x86 Vulkan Turnip、OpenGL Zink、DXVK D3D11/D3D11VA）、最新 `kmd\dbygpu.sys`、`venus\dbyvenus.sys` 以及安装/回滚脚本。
-- `dby-peripheral-drivers-v29-20261217.zip`：外设驱动 `.sys` / `.inf` / `.cat` 包（`dby-audio`、`dby-bt`、`dby-sensors`、`dby-touch`、`dby-wifibus`）。
+### 1. 安装外设驱动包（`dby_v29_pkg`）
 
----
-
-## 五、安装外设驱动（`dby_v29_pkg`）
-
-在以管理员权限运行的终端中，依次使用 `pnputil` 添加并安装各驱动的 `.inf`（示例路径假设已解压到 `C:\dby_pkg\dby_v29_pkg`）：
+在**管理员 PowerShell** 中按顺序通过 `pnputil` 安装（若已放置好对应原厂固件，驱动加载更完整）：
 
 ```powershell
 $pkg = "C:\dby_pkg\dby_v29_pkg"
 foreach ($dir in @("dby-wifibus", "dby-bt", "dby-touch", "dby-sensors", "dby-audio")) {
-  $inf = Get-ChildItem "$pkg\$dir\*.inf" | Select-Object -First 1
+  $inf = Get-ChildItem "$pkg\$dir\*.inf" -ErrorAction SilentlyContinue | Select-Object -First 1
   if ($inf) {
     Write-Host "Installing $($inf.Name) ..."
     pnputil /add-driver $inf.FullName /install
@@ -62,59 +82,48 @@ foreach ($dir in @("dby-wifibus", "dby-bt", "dby-touch", "dby-sensors", "dby-aud
 }
 ```
 
-> 说明：
-> - `dby-audio`、`dby-sensors` 等驱动在运行时需要配套的厂商固件（ADSP / SLPI DSP 固件），缺少固件时设备可能无法正常工作。
-> - 如果此前已安装过旧版本驱动或存在文件占用，请先在设备管理器卸载旧设备或重启后再安装。
+### 2. 安装 Adreno 650 GPU v2 栈
 
----
+> **重要前提**：`install_dby_gpu.ps1` 采用**原地替换**逻辑，会在 `C:\Windows\System32\DriverStore\FileRepository\elishrgpu.inf_arm64_*\` 中查找既有的 `elishrgpu.sys`，将其备份至 `C:\dbygpu\backup_pre_install` 后用 `kmd\dbygpu.sys` 覆盖，再部署 ARM64 / x64 / x86 的 Turnip Vulkan、Zink OpenGL、DXVK D3D11/D3D11VA 动态库及相应注册表项。
 
-## 六、安装 Adreno 650 GPU v2 栈与 Venus 硬解
-
-### 1. 安装 GPU 用户态与 KMD（`install_dby_gpu.ps1`）
-
-**前置说明**：`install_dby_gpu.ps1` 采用“原地替换”方式工作，脚本会在 `C:\Windows\System32\DriverStore\FileRepository\elishrgpu.inf_arm64_*\` 下查找既有的 `elishrgpu.sys`，将其备份到 `C:\dbygpu\backup_pre_install` 后用 `kmd\dbygpu.sys` 替换，并复制 `system32\` / `syswow64\` 中的 Vulkan、OpenGL、D3D11 动态库与注册表项。
-
-因此请先确认系统中已存在 `elishrgpu.inf_arm64_*` 驱动包，然后以管理员 PowerShell 运行：
+确认系统 DriverStore 已存在 `elishrgpu.inf_arm64_*` 后，在**管理员 PowerShell** 中运行：
 
 ```powershell
 cd C:\dby_pkg\dby-gpu-v2-full
 powershell -ExecutionPolicy Bypass -File .\install_dby_gpu.ps1
 ```
 
-如需回滚，可运行同目录下的 `.\rollback_dby_gpu.ps1`。
+若需要回退本次 GPU 替换，可执行同目录下的 `.\rollback_dby_gpu.ps1`。若系统为全新安装且尚无 `elishrgpu.sys`，请先补齐基础显示驱动包，或基于 `dby-gpu-v2/kmd/` 自行打包安装。
 
-> 若你的系统是全新安装、尚未包含 `elishrgpu.sys`，请不要直接运行替换脚本，需先部署对应的基础显示驱动包或参考 `dby-gpu-v2/kmd/` 自行打包安装。
+### 3. 注册并启动 Venus 硬件视频解码（`dbyvenus.sys`）
 
-### 2. 部署 Venus 硬件视频解码（`dbyvenus.sys`）
-
-1. 将解压包中的 `venus\dbyvenus.sys` 复制到 `C:\Windows\System32\drivers\dbyvenus.sys`。
-2. 以管理员权限注册并启动服务（如已存在则先停止再替换）：
+1. 将解压目录中的 `venus\dbyvenus.sys` 复制到 `C:\Windows\System32\drivers\dbyvenus.sys`。
+2. 在**管理员命令行**中创建并启动内核服务：
    ```cmd
    sc create dbyvenus type= kernel start= auto binPath= "C:\Windows\System32\drivers\dbyvenus.sys"
    sc start dbyvenus
    ```
-3. 如后续需要更新 `dbyvenus.sys`，请先关闭 Edge / Chrome 等可能占用硬解的浏览器，再执行 `sc stop dbyvenus`。
+3. 后续升级 `dbyvenus.sys` 前，请先关闭 Edge、Chrome 等可能占用视频硬解的浏览器，再执行 `sc stop dbyvenus`。
 
 ---
 
-## 七、重启与基础验收清单
+## 第五部分：重启验收与可选设置
 
-重启平板进入系统后，可按以下顺序核对：
-
-1. **显示与刷新率**：确认桌面正常进入、分辨率为 `2560×1600`，检查 `C:\Windows\elish-gpu-kmd.log` 或 `elish-gpu-kmd-b.log` 确认 GPU 驱动已加载。
-2. **Vulkan / OpenGL / D3D11**：确认 `C:\Windows\System32\freedreno_icd.aarch64.json` 等 ICD 文件与注册表项已就位。
-3. **Venus 硬解**：在终端执行 `sc query dbyvenus` 确认状态为 `RUNNING`，并查看 `C:\Windows\dby-venus.log`。
-4. **外设**：在设备管理器中核对触摸、蓝牙、Wi-Fi、音频与传感器状态，确保无意外感叹号或崩溃。
+1. **基础功能检查**
+   - **显示与 GPU**：确认桌面正常进入（`2560×1600`），检查 `C:\Windows\elish-gpu-kmd.log` 或 `C:\Windows\elish-gpu-kmd-b.log` 确认 KMD 加载与运行状态。
+   - **图形 API**：确认 `C:\Windows\System32\freedreno_icd.aarch64.json` 等 ICD 文件存在，并已写入 `HKLM:\SOFTWARE\Khronos\Vulkan\Drivers`。
+   - **Venus 硬解**：执行 `sc query dbyvenus` 确认状态为 `RUNNING`，并查看 `C:\Windows\dby-venus.log`。
+   - **外设**：在设备管理器检查触摸、蓝牙、Wi-Fi、音频与传感器状态。
+2. **固定无线网卡 MAC（可选）**
+   - 如因随机 MAC 导致无法连接路由器，可在管理员 PowerShell 中固定地址：
+     ```powershell
+     Set-NetAdapterAdvancedProperty -Name "WLAN" -RegistryKeyword "NetworkAddress" -RegistryValue "021122334455"
+     ```
+3. **常见排错**
+   - **提示 `elishrgpu.sys not found`**：DriverStore 中缺少基础 `elishrgpu.inf_arm64_*` 包，需先安装基础包。
+   - **无法进入桌面或黑屏**：进入 Recovery / Android 挂载 Windows 分区，使用 `C:\dbygpu\backup_pre_install` 备份还原 `elishrgpu.sys` 与对应 DLL，必要时刷回原机 `boot` 备份。
+   - **日志时间戳异常**：平板在 NTP 同步前可能显示 `2024/4/1`，排查问题时请直接读取日志内容，不要只按修改时间排序。
 
 ---
 
-## 八、常见问题
-
-- **执行 `install_dby_gpu.ps1` 提示 `elishrgpu.sys not found`**：说明 DriverStore 里还没有基础 `elishrgpu.inf_arm64_*` 驱动包，需先安装基础包后再执行原地替换。
-- **驱动提示无法验证数字签名**：检查 `bcdedit /enum` 中 `testsigning` 是否为 `Yes`，以及签名证书是否已受信任。
-- **无法进桌面或显示异常**：通过 Recovery / Android 侧挂载 Windows 分区，用 `C:\dbygpu\backup_pre_install` 中的备份文件还原 `elishrgpu.sys` 与 `System32` / `SysWOW64` 下对应 DLL，或刷回原机 `boot` 分区备份。
-- **平板时间回到 `2024/4/1`**：在未完成 NTP 对时前不要依赖文件修改时间排序排查日志，请直接查看对应日志内容。
-
----
-
-> **免责声明**：本安装教程由 AI 代写，仅供参考。内容基于仓库现有文件与脚本结构整理，可能随项目迭代或不同设备环境存在差异；请在操作前自行核对命令与路径，并做好完整数据与分区备份。
+> **免责声明**：本安装教程由 AI 代写，仅供参考。流程编排参考了社区同类 SM8250 WoA 项目的文档结构并结合本仓库实际内容重写；不同批次设备与系统版本可能存在差异，操作前请务必自行核对命令与分区信息并做好完整备份。
