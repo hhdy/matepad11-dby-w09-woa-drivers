@@ -58,7 +58,8 @@
 - [`glasses666/dby-w09-boot-research`](https://github.com/glasses666/dby-w09-boot-research) — 启动链路研究
 - [`zytstudio/DBY-W09-Kernel`](https://github.com/zytstudio/DBY-W09-Kernel) — DBY-W09 内核参考
 - `tfa987X_win` — NXP TFA9874 Windows 功放驱动参考
-- `WQSQW/uefi_dby_w09`、`WQSQW/UniXNU-dby_w09` — DBY-W09 UEFI 参考镜像
+- [`WQSQW/uefi-dby_w09`](https://github.com/WQSQW/uefi-dby_w09) — DBY-W09 UEFI 上游基础（配套 UEFI 修改自该仓库）
+- [`WQSQW/UniXNU-dby_w09`](https://github.com/WQSQW/UniXNU-dby_w09) — DBY-W09 UEFI / 移植参考
 - **华为 Kona 官方开源内核源码**与 **DBY-W09 真机设备树（DTS）** — 寄存器、引脚、时钟与外设参数的权威依据
 
 ### UEFI 与 ACPI 基座
