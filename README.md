@@ -1,8 +1,10 @@
-# 华为 MatePad 11 2021（DBY-W09 / SM8250）Windows on ARM 驱动合集
+﻿# 华为 MatePad 11 2021（DBY-W09 / SM8250）Windows on ARM 驱动合集
 
 本仓库收录华为 MatePad 11 2021（`DBY-W09`，高通骁龙 865 / SM8250 Kona，Adreno 650，12 GB RAM，`NT36523` 2560×1600 @ 120 Hz）运行 **Windows 11 ARM64** 所需的全部当前版本驱动源码、ACPI 定义与可安装驱动包。
 
 配套 UEFI 镜像与补丁脚本请见：[hhdy/matepad11-dby-w09-uefi](https://github.com/hhdy/matepad11-dby-w09-uefi)。
+
+安装步骤参考（AI 代写，仅供参考）：[INSTALL.md](INSTALL.md)。
 
 ## 目录结构
 
