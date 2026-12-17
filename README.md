@@ -1,32 +1,71 @@
-﻿# Huawei MatePad 11 2021 (DBY-W09, SM8250) Windows on ARM Drivers
+# 华为 MatePad 11 2021（DBY-W09 / SM8250）Windows on ARM 驱动合集
 
-Source code and installable driver packages for running Windows 11 ARM64 on the Huawei MatePad 11 2021 (\DBY-W09\, Qualcomm Snapdragon 865 / SM8250 Kona, Adreno 650).
+本仓库收录华为 MatePad 11 2021（`DBY-W09`，高通骁龙 865 / SM8250 Kona，Adreno 650，12 GB RAM，`NT36523` 2560×1600 @ 120 Hz）运行 **Windows 11 ARM64** 所需的全部当前版本驱动源码、ACPI 定义与可安装驱动包。
 
-## Contents
+配套 UEFI 镜像与补丁脚本请见：[hhdy/matepad11-dby-w09-uefi](https://github.com/hhdy/matepad11-dby-w09-uefi)。
 
-| Directory | Description |
+## 目录结构
+
+| 目录 | 说明 |
 | :--- | :--- |
-| \dby-gpu-v2/\ | Adreno 650 GPU stack: WDDM KMD (\dbygpu.sys\), Venus hardware video decode (\dbyvenus.sys\), Turnip Vulkan overlay, DXVK D3D11/D3D11VA UMD wrapper, scripts & docs |
-| \dby-audio/\ | SmartPA TFA9874 / ADSP audio driver (\dby-audio.sys\) & ACPI tables |
-| \dby-touch/\ | NT36523 touchscreen & stylus driver (\dby-touch.sys\, \dby-pen.cpp\) & ACPI tables |
-| \dby-sensors/\ | SLPI / FastRPC / QMI HID sensor driver (\dby-sensors.sys\) & ACPI tables |
-| \dby-bt/\ | Bluetooth driver (\dby-bt.sys\) & ACPI tables |
-| \dby-wifi/\ | Wi-Fi ACPI definitions & install scripts |
-| \dby-wifibus/\ | Wi-Fi bus driver (\dby-wifibus.sys\) & ACPI tables |
-| \dby-batt/\ | Battery ACPI definitions & scripts |
-| \dby-pep/\ | PEP (Power Engine Plug-in) ACPI definitions & scripts |
-| \dby-chg/\ | Charging driver source |
-| \dby-otg/\ | USB OTG driver source |
-| \dby-blflt/\ | Backlight filter driver source |
-| \dby-pcie/\ | PCIe driver package & install scripts |
-| \packages/\ | Prebuilt small driver packages (\.sys\/\.inf\/\.cat\) and GPU install scripts |
+| `dby-gpu-v2/` | Adreno 650 GPU v2 栈：WDDM KMD（`dbygpu.sys`）、Venus 硬件视频解码（`dbyvenus.sys`）、Turnip Vulkan 覆盖层、DXVK D3D11/D3D11VA UMD 桥接层、脚本与文档 |
+| `dby-audio/` | SmartPA TFA9874 / ADSP 音频驱动（`dby-audio.sys`）及 ACPI 表 |
+| `dby-touch/` | NT36523 触摸屏与手写笔驱动（`dby-touch.sys`、`dby-pen.cpp`）及 ACPI 表 |
+| `dby-sensors/` | SLPI / FastRPC / QMI HID 传感器驱动（`dby-sensors.sys`）及 ACPI 表 |
+| `dby-bt/` | 蓝牙驱动（`dby-bt.sys`）及 ACPI 表 |
+| `dby-wifi/` | Wi-Fi ACPI 定义与安装脚本 |
+| `dby-wifibus/` | Wi-Fi 总线驱动（`dby-wifibus.sys`）及 ACPI 表 |
+| `dby-batt/` | 电池 ACPI 定义与脚本 |
+| `dby-pep/` | 高通 PEP（Power Engine Plug-in）ACPI 定义与脚本 |
+| `dby-chg/` | 充电驱动源码 |
+| `dby-otg/` | USB OTG 驱动源码 |
+| `dby-blflt/` | 背光过滤驱动源码 |
+| `dby-pcie/` | PCIe 驱动包与安装脚本 |
+| `packages/` | 预编译小体积驱动包（`.sys` / `.inf` / `.cat`）及 GPU 安装/回滚脚本、`icd` JSON |
 
-## Prebuilt Releases
+## 预编译发布包（Releases）
 
-Full prebuilt userspace GPU/Vulkan/OpenGL/D3D11 DLL bundles (\dby-gpu-v2-full\, updated with the latest \dbygpu.sys\ and \dbyvenus.sys\) are attached under **GitHub Releases** to keep this repository lightweight.
+为保持 Git 仓库轻量，完整预编译驱动包统一发布在 **[Releases](https://github.com/hhdy/matepad11-dby-w09-woa-drivers/releases)**：
 
-## Notes
+- `dby-gpu-v2-full-20261217.zip`：最新编译的 `dbygpu.sys`（`180,624` 字节，`2026-12-17`）、`dbyvenus.sys`（`40,336` 字节）及 ARM64 / x64 / x86 Turnip Vulkan、Zink OpenGL、DXVK D3D11/D3D11VA DLL 与安装脚本。
+- `dby-peripheral-drivers-v29-20261217.zip`：`dby-audio`、`dby-bt`、`dby-sensors`、`dby-touch`、`dby-wifibus` 的 `.sys` / `.inf` / `.cat` 安装包。
 
-- Proprietary vendor firmware blobs (\endor_fw/\, \dsp.img\), crash dumps, debug symbols, logs, and SSH/signing keys are intentionally excluded.
-- Tested on \DBY-W09\ (12 GB RAM, \NT36523\ 2560x1600 @ 120 Hz, Windows 11 ARM64).
-- All drivers are experimental porting work; use at your own risk and keep a working recovery environment available.
+## 参考仓库与致谢
+
+本项目在开发与移植过程中参考了以下开源项目与资料：
+
+### SM8250 / 小米平板 5 Pro（elish）WoA 参考系
+- [`lgs3137/windows_oem_xiaomi_elish`](https://github.com/lgs3137/windows_oem_xiaomi_elish) — 本项目自签驱动的主要参考来源（`elish-*` WDK ARM64 驱动架构、触摸/Wi-Fi/蓝牙/PEP 思路）
+- [`WOA-Project/windows_silicon_qcom_kona`](https://github.com/WOA-Project/windows_silicon_qcom_kona) — 高通 Kona（SM8250）Windows BSP 参考
+- [`nishant713/woa-pipa-v2`](https://github.com/nishant713/woa-pipa-v2) — QualcommPEP（`qcpep.sys`）上游源码参考
+- [`Project-Aloha/mu_aloha_platforms`](https://github.com/Project-Aloha/mu_aloha_platforms) — elish UEFI 平台定义
+- [`scx110a/xiaomi-elish-driver-pack`](https://github.com/scx110a/xiaomi-elish-driver-pack) — elish 驱动打包参考
+- [`erdilS/Port-Windows-11-Xiaomi-Pad-5`](https://github.com/erdilS/Port-Windows-11-Xiaomi-Pad-5) — 安装流程与踩坑参考
+
+### GPU / D3D11 / Vulkan / DXVK
+- **Adreno740-KMD / Adreno740-UMD-Mesa / Adreno740-D3D11-DXVK** — `dby-gpu-v2` KMD、Turnip/Mesa UMD 与 D3D11 桥接层参考框架
+- [`doitsujin/dxvk`](https://github.com/doitsujin/dxvk)、[`anonymix007/dxvk`](https://github.com/anonymix007/dxvk)（`umd` 分支）— DXVK D3D11 转 Vulkan（zlib/libpng License）
+- [`Droid-VM/virtio-d3d11`](https://github.com/Droid-VM/virtio-d3d11) — D3D11 UMD 桥接架构参考（AGPL-3.0-or-later）
+- [`bangbang0822/adreno740-a650`](https://github.com/bangbang0822/adreno740-a650)、[`FFT-infra/Adreno650`](https://github.com/FFT-infra/Adreno650) — Adreno 650 移植预研参考
+- `thirdparty/triton/*`（Turing Software LLC，MIT License）、`include/winddk/winddk_compat.h`（VMware, Inc.，MIT License）
+
+### DBY-W09 本机型 Linux / 音频 / UEFI 移植
+- [`CoWave-Fall/linux-on-arm-matepad11`](https://github.com/CoWave-Fall/linux-on-arm-matepad11)（原 `StrayLoaf/linux-on-arm-matepad11`）— 音频关键参考（扬声器 TDM 与 WCD938x 采集补丁）
+- [`svesnav/linux-dby-w09`](https://github.com/svesnav/linux-dby-w09) — DBY-W09 Linux 移植与设备树参考
+- [`youzjuzi/dby-w09-linux`](https://github.com/youzjuzi/dby-w09-linux) — DBY-W09 Linux 移植参考
+- [`glasses666/dby-w09-boot-research`](https://github.com/glasses666/dby-w09-boot-research) — 启动链路研究
+- [`zytstudio/DBY-W09-Kernel`](https://github.com/zytstudio/DBY-W09-Kernel) — DBY-W09 内核参考
+- `tfa987X_win` — NXP TFA9874 Windows 功放驱动参考
+- `WQSQW/uefi_dby_w09`、`WQSQW/UniXNU-dby_w09` — DBY-W09 UEFI 参考镜像
+- **华为 Kona 官方开源内核源码**与 **DBY-W09 真机设备树（DTS）** — 寄存器、引脚、时钟与外设参数的权威依据
+
+### UEFI 与 ACPI 基座
+- [`Project-Silicium/Mu-Silicium`](https://github.com/Project-Silicium/Mu-Silicium)、[`Project-Silicium/Guides`](https://github.com/Project-Silicium/Guides) — UEFI 构建及 ACPI/PEP0 生成参考
+- [`edk2-porting/edk2-msm`](https://github.com/edk2-porting/edk2-msm)、[`0xSelenicDove/edk2-msm-munch`](https://github.com/0xSelenicDove/edk2-msm-munch)
+- [`tianocore/edk2-platforms`](https://github.com/tianocore/edk2-platforms)、[`microsoft/mu_basecore`](https://github.com/microsoft/mu_basecore)、[`microsoft/mu_plus`](https://github.com/microsoft/mu_plus)
+
+## 注意事项
+
+- 仓库已排除专有厂商固件（`vendor_fw/`、`dsp.img`）、崩溃转储（`.dmp`）、编译中间产物（`.obj`/`.pdb`）、运行日志以及 SSH/签名私钥。
+- 所有驱动仍属实验性移植成果，刷入前请务必做好备份并保留可用的 Recovery 环境。
+- 涉及 `Adreno740-D3D11-DXVK` 桥接层的组件沿用其上游许可证（**AGPL-3.0-or-later**），其余第三方组件保留各自原许可证。
