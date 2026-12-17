@@ -45,6 +45,15 @@
 - [`erdilS/Port-Windows-11-Xiaomi-Pad-5`](https://github.com/erdilS/Port-Windows-11-Xiaomi-Pad-5) — 安装流程与踩坑参考
 
 ### GPU / D3D11 / Vulkan / DXVK
+
+**实现路径（`dby-gpu-v2`）：**
+- **D3D11**：`D3D11 → DXVK (dby_d3d11umd) → Vulkan (Turnip) → KMD (dbygpu.sys) → Adreno 650`
+- **Vulkan**：`Vulkan → Turnip (vulkan_freedreno) → KMD (dbygpu.sys) → Adreno 650`
+- **OpenGL**：`OpenGL 4.6 → Zink (dby_ogl) → Vulkan (Turnip) → KMD (dbygpu.sys) → Adreno 650`
+- **视频硬解**：`D3D11VA → dby_d3d11umd → \\.\QcomIris → Venus (dbyvenus.sys) → SM8250 Venus`
+- **显示输出**：`DWM / DXGI → a740_dxgi（异步三缓冲 Flip）→ KMD (dbygpu.sys) → apps_smmu CB7 零拷贝 → MDSS / NT36523 (120 Hz)`
+
+- [`sjkxciuciu/WOA-AT-ELISH`](https://github.com/sjkxciuciu/WOA-AT-ELISH) — GPU 驱动移植参考
 - **Adreno740-KMD / Adreno740-UMD-Mesa / Adreno740-D3D11-DXVK** — `dby-gpu-v2` KMD、Turnip/Mesa UMD 与 D3D11 桥接层参考框架
 - [`doitsujin/dxvk`](https://github.com/doitsujin/dxvk)、[`anonymix007/dxvk`](https://github.com/anonymix007/dxvk)（`umd` 分支）— DXVK D3D11 转 Vulkan（zlib/libpng License）
 - [`Droid-VM/virtio-d3d11`](https://github.com/Droid-VM/virtio-d3d11) — D3D11 UMD 桥接架构参考（AGPL-3.0-or-later）
