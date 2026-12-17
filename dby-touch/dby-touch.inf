@@ -1,0 +1,64 @@
+;
+; dby-touch.inf - Huawei MatePad 11 (DBY-W09) Touchscreen (Novatek NT36523 THP)
+; Stack: ACPI\DBYT3652 PDO -> dby-touch (KMDF lower filter) -> mshidkmdf -> hidclass
+;
+[Version]
+Signature   = "$WINDOWS NT$"
+Class       = HIDClass
+ClassGuid   = {745a17a0-74d3-11d0-b6fe-00a0c90f57da}
+Provider    = %Mfg%
+CatalogFile = dby-touch.cat
+DriverVer   = 12/15/2026,1.0.0.12
+PnpLockdown = 1
+
+[DestinationDirs]
+DefaultDestDir = 13
+
+[SourceDisksNames]
+1 = %Disk%,,,""
+
+[SourceDisksFiles]
+dby-touch.sys = 1,,
+
+[Manufacturer]
+%Mfg% = Std,NTARM64.10.0...16299
+
+[Std.NTARM64.10.0...16299]
+%Desc% = DbyTouch_Inst, ACPI\DBYT3652
+
+[DbyTouch_Inst.NT]
+Include   = MsHidKmdf.inf
+Needs     = MsHidKmdf.NT
+CopyFiles = DbyTouch_Files
+
+[DbyTouch_Files]
+dby-touch.sys
+
+[DbyTouch_Inst.NT.HW]
+AddReg = DbyTouch_HW_AddReg
+
+[DbyTouch_HW_AddReg]
+HKR,,"LowerFilters",0x00010000,"dby-touch"
+
+[DbyTouch_Inst.NT.Services]
+Include    = MsHidKmdf.inf
+Needs      = MsHidKmdf.NT.Services
+AddService = dby-touch,, DbyTouch_Svc
+
+[DbyTouch_Svc]
+DisplayName   = %Desc%
+ServiceType   = 1
+StartType     = 3
+ErrorControl  = 1
+ServiceBinary = %13%\dby-touch.sys
+
+[DbyTouch_Inst.NT.Wdf]
+KmdfService = dby-touch, DbyTouch_Wdf
+
+[DbyTouch_Wdf]
+KmdfLibraryVersion = 1.15
+
+[Strings]
+Mfg  = "Huawei MatePad 11 DBY-W09 WOA Project"
+Disk = "dby-touch install disk"
+Desc = "Huawei MatePad 11 Touchscreen (Novatek NT36523)"

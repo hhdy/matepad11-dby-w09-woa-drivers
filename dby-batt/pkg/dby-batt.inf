@@ -1,0 +1,60 @@
+;
+; dby-batt.inf - Huawei MatePad 11 (DBY-W09) battery
+;   PM8150B FG gen4 via SPMI PMIC-arbiter v5 observer channel (read-only).
+;   Binds to ACPI\DBYB0001 declared by the patched DSDT.
+;
+; v1.0.0.1 uses the unmodified elishbatt.sys binary (ARM64, imports BATTC.SYS +
+; WDFLDR, contains no hard-coded hardware ID, so it binds to any devnode).
+; Capacity is still elish's 34.3 Wh in this build - SOC%/voltage/current/temp
+; are already DBY-accurate because they come from the gauge, not the profile.
+;
+[Version]
+Signature   = "$WINDOWS NT$"
+Class       = Battery
+ClassGuid   = {72631e54-78a4-11d0-bcf7-00aa00b7b32a}
+Provider    = %Mfg%
+CatalogFile = dby-batt.cat
+DriverVer   = 12/10/2026,1.0.0.1
+PnpLockdown = 1
+
+[DestinationDirs]
+DefaultDestDir = 13
+
+[SourceDisksNames]
+1 = %Disk%,,,""
+
+[SourceDisksFiles]
+dby-batt.sys = 1,,
+
+[Manufacturer]
+%Mfg% = Std,NTARM64.10.0...16299
+
+[Std.NTARM64.10.0...16299]
+%Desc% = Batt_Inst, ACPI\DBYB0001
+
+[Batt_Inst.NT]
+CopyFiles = Batt_Files
+
+[Batt_Files]
+dby-batt.sys
+
+[Batt_Inst.NT.Services]
+AddService = dbybatt, 0x00000002, Batt_Svc
+
+[Batt_Svc]
+DisplayName   = %Desc%
+ServiceType   = 1
+StartType     = 3
+ErrorControl  = 1
+ServiceBinary = %13%\dby-batt.sys
+
+[Batt_Inst.NT.Wdf]
+KmdfService = dbybatt, Batt_Wdf
+
+[Batt_Wdf]
+KmdfLibraryVersion = 1.31
+
+[Strings]
+Mfg  = "DBY-W09 Windows Project"
+Disk = "dby-batt install disk"
+Desc = "Huawei MatePad 11 Battery (PM8150B FG)"

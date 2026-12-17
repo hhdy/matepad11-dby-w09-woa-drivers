@@ -1,0 +1,55 @@
+;
+; dby-wifibus.inf - Huawei MatePad 11 (DBY-W09) Virtual PCIe Bus Driver for QCA6391 Wi-Fi
+; Binds to ACPI\DBYPCIE, enumerates PCI\VEN_17CB&DEV_1101&SUBSYS_010817CB&REV_00 directly
+; over preboot-trained PCIe0 ECAM (0x60000000/0x60100000) without pci.sys root-port code 12.
+;
+[Version]
+Signature   = "$WINDOWS NT$"
+Class       = System
+ClassGuid   = {4d36e97d-e325-11ce-bfc1-08002be10318}
+Provider    = %Mfg%
+CatalogFile = dby-wifibus.cat
+DriverVer   = 12/09/2026,1.0.0.3
+PnpLockdown = 1
+
+[DestinationDirs]
+DefaultDestDir = 13
+
+[SourceDisksNames]
+1 = %Disk%,,,""
+
+[SourceDisksFiles]
+dby-wifibus.sys = 1,,
+
+[Manufacturer]
+%Mfg% = Std,NTARM64.10.0...16299
+
+[Std.NTARM64.10.0...16299]
+%Desc% = DbyWifiBus_Inst, ACPI\DBYP0001
+
+[DbyWifiBus_Inst.NT]
+CopyFiles = DbyWifiBus_Files
+
+[DbyWifiBus_Files]
+dby-wifibus.sys
+
+[DbyWifiBus_Inst.NT.Services]
+AddService = dby-wifibus, 0x00000002, DbyWifiBus_Svc
+
+[DbyWifiBus_Svc]
+DisplayName   = %Desc%
+ServiceType   = 1
+StartType     = 3
+ErrorControl  = 1
+ServiceBinary = %13%\dby-wifibus.sys
+
+[DbyWifiBus_Inst.NT.Wdf]
+KmdfService = dby-wifibus, DbyWifiBus_Wdf
+
+[DbyWifiBus_Wdf]
+KmdfLibraryVersion = 1.15
+
+[Strings]
+Mfg  = "Huawei MatePad 11 DBY-W09 WOA Project"
+Disk = "dby-wifibus install disk"
+Desc = "Huawei MatePad 11 PCIe0 Wi-Fi Bus (QCA6391)"

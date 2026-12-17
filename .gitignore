@@ -1,0 +1,29 @@
+﻿# Build intermediates & debug symbols
+*.obj
+*.pdb
+*.ilk
+*.exp
+*.lib
+*.bak
+*.dmp
+*.log
+*.tmp
+
+# Secrets & keys
+.gh_token
+id_ed25519*
+id_rsa*
+*.pem
+*.pfx
+*.p12
+
+# Large archives / firmware dumps / binaries (use GitHub Releases)
+*.tar
+*.tar.gz
+*.zip
+*.img
+vendor_fw/
+fw/
+dist_3fb/
+out/
+tmp_reg/

@@ -1,0 +1,53 @@
+;
+; dby-bt.inf - Huawei MatePad 11 (DBY-W09) Qualcomm QCA6391 Bluetooth (UART6 -> BthMini)
+;
+[Version]
+Signature   = "$WINDOWS NT$"
+Class       = System
+ClassGuid   = {4d36e97d-e325-11ce-bfc1-08002be10318}
+Provider    = %Mfg%
+CatalogFile = dby-bt.cat
+DriverVer   = 12/09/2026,1.0.0.5
+PnpLockdown = 1
+
+[DestinationDirs]
+DefaultDestDir = 13
+
+[SourceDisksNames]
+1 = %Disk%,,,""
+
+[SourceDisksFiles]
+dby-bt.sys = 1,,
+
+[Manufacturer]
+%Mfg% = Std,NTARM64.10.0...16299
+
+[Std.NTARM64.10.0...16299]
+%Desc% = DbyBt_Inst, ACPI\DBY6391
+
+[DbyBt_Inst.NT]
+CopyFiles = DbyBt_Files
+
+[DbyBt_Files]
+dby-bt.sys
+
+[DbyBt_Inst.NT.Services]
+AddService = dby-bt, 0x00000002, DbyBt_Svc
+
+[DbyBt_Svc]
+DisplayName   = %Desc%
+ServiceType   = 1
+StartType     = 3
+ErrorControl  = 1
+ServiceBinary = %13%\dby-bt.sys
+
+[DbyBt_Inst.NT.Wdf]
+KmdfService = dby-bt, DbyBt_Wdf
+
+[DbyBt_Wdf]
+KmdfLibraryVersion = 1.15
+
+[Strings]
+Mfg  = "Huawei MatePad 11 DBY-W09 WOA Project"
+Disk = "dby-bt install disk"
+Desc = "Huawei MatePad 11 Bluetooth Transport (QCA6391)"
