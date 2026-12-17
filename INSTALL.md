@@ -1,4 +1,4 @@
-# 华为 MatePad 11 2021（DBY-W09）Windows 11 ARM64 安装教程
+﻿# 华为 MatePad 11 2021（DBY-W09）Windows 11 ARM64 安装教程
 
 本教程面向 **华为 MatePad 11 2021（`DBY-W09`，SM8250 Kona）**，按从准备到验收的顺序说明如何配合本仓库与 [matepad11-dby-w09-uefi](https://github.com/hhdy/matepad11-dby-w09-uefi) 部署 Windows 11 ARM64。
 
@@ -85,6 +85,12 @@ foreach ($dir in @("dby-wifibus", "dby-bt", "dby-touch", "dby-sensors", "dby-aud
 ### 2. 安装 Adreno 650 GPU v2 栈
 
 > **重要前提**：`install_dby_gpu.ps1` 采用**原地替换**逻辑，会在 `C:\Windows\System32\DriverStore\FileRepository\elishrgpu.inf_arm64_*\` 中查找既有的 `elishrgpu.sys`，将其备份至 `C:\dbygpu\backup_pre_install` 后用 `kmd\dbygpu.sys` 覆盖，再部署 ARM64 / x64 / x86 的 Turnip Vulkan、Zink OpenGL、DXVK D3D11/D3D11VA 动态库及相应注册表项。
+
+**全新系统请先安装附带的 `base_elishrgpu` 基础显示驱动包**（`MatePad 11` 目前也需要安装此包以注册 `ROOT\ELISHGPU` 与 DriverStore 壳；等后续整个 GPU 驱动重新合并为一版后会移除此依赖）：
+
+```powershell
+pnputil /add-driver "C:\dby_pkg\dby-gpu-v2-full\base_elishrgpu\elishrgpu.inf" /install
+```
 
 确认系统 DriverStore 已存在 `elishrgpu.inf_arm64_*` 后，在**管理员 PowerShell** 中运行：
 

@@ -30,6 +30,7 @@
 为保持 Git 仓库轻量，完整预编译驱动包统一发布在 **[Releases](https://github.com/hhdy/matepad11-dby-w09-woa-drivers/releases)**：
 
 - `dby-gpu-v2-full-20261217.zip`：最新编译的 `dbygpu.sys`（`180,624` 字节，`2026-12-17`）、`dbyvenus.sys`（`40,336` 字节）及 ARM64 / x64 / x86 Turnip Vulkan、Zink OpenGL、DXVK D3D11/D3D11VA DLL 与安装脚本。
+  - **注意**：压缩包内（及 `packages/dby-gpu-v2/base_elishrgpu/`）已附带 `elishrgpu` 基础显示驱动包（`elishrgpu.inf` / `.cat` / `.sys`）。**MatePad 11（DBY-W09）目前也需要先安装该基础包**再运行 `install_dby_gpu.ps1`，等后续整个 GPU 驱动重新合并为一版后会删掉该依赖。
 - `dby-peripheral-drivers-v29-20261217.zip`：`dby-audio`、`dby-bt`、`dby-sensors`、`dby-touch`、`dby-wifibus` 的 `.sys` / `.inf` / `.cat` 安装包。
 
 ## 参考仓库与致谢
