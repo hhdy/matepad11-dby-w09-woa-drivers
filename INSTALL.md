@@ -67,6 +67,19 @@ bcdedit /set bootstatuspolicy ignoreallfailures
 
 将两个 Release 压缩包解压至平板本地目录（下文以 `C:\dby_pkg\` 为例）。
 
+### 0. 安装 USB / Type-C / OTG 与 SM8250 平台基础驱动（`pe-usb-drivers`）
+
+从 Release 下载 `dby-usb-platform-drivers-20261219.zip`（对应仓库 `packages/pe-usb-drivers/`）并解压到 `C:\dby_pkg\pe-usb-drivers`，以**管理员 PowerShell** 运行自带安装脚本：
+
+```powershell
+cd C:\dby_pkg\pe-usb-drivers
+powershell -ExecutionPolicy Bypass -File .\install_usb_platform.ps1
+```
+
+> **两点说明**：
+> - **`otg\dby-otg.sys` 无配套 `.inf`**：它是 Legacy 内核服务驱动，不走 `pnputil`，脚本会自动将其复制到 `C:\Windows\System32\drivers\dby-otg.sys` 并执行 `sc create dby-otg type= kernel start= system binPath= "C:\Windows\System32\drivers\dby-otg.sys"` 与 `sc start dby-otg` 注册启动。
+> - **签名提示说明**：其中 16 个 Kona 平台 `.cat` 的签发者为社区证书链 `Windows On Andromeda Production PCA 2023`，导入 `ElishTestDriverCert.cer` 后仍可能弹窗提示“无法验证发布者”。确保已开启 `testsigning on`，在线安装时点击**“始终安装”**即可；若在 WinPE 下使用 `dism /Add-Driver` 离线注入，请附加 `/ForceUnsigned` 参数。
+
 ### 1. 安装外设驱动包（`dby_v29_pkg`）
 
 在**管理员 PowerShell** 中按顺序通过 `pnputil` 安装（若已放置好对应原厂固件，驱动加载更完整）：
