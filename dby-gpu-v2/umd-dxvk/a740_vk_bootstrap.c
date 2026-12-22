@@ -80,7 +80,9 @@ static BOOL CALLBACK a740_init_shader_cache_once(PINIT_ONCE once, PVOID param, P
     }
 
     /* DBY-W09 (Adreno 650): do NOT override TU_DEBUG with A7xx-only 'nocb'.
-     * Phase 2 Turnip (tu_knl_wddm.cc) already configures verified A650 defaults. */
+     * Phase 2 Turnip (tu_knl_wddm.cc) already configures verified A650 defaults.
+     * Keep DXVK Graphics Pipeline Library OFF by default (aligned with Xiaomi 6S Pro)
+     * to avoid Turnip GPL shader-link flicker/stutter; user DXVK_CONFIG still wins. */
 
     /* Configure persistent DXVK IR shader cache (%LOCALAPPDATA%\DbyGpu\shader_cache\dxvk).
      * Turnip independently caches compiled SPIR-V -> Adreno A650 ir3 ISA binaries in

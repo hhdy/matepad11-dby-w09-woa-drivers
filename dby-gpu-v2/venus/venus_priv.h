@@ -42,6 +42,12 @@ BOOLEAN HfiReadQueue(ULONG qIdx, UCHAR *outBuf, ULONG maxBytes, ULONG *outBytes)
 VOID    HfiDumpSfr(VOID);
 VOID    VenusAckIrq(VOID);
 
+/* SM8250 Apps SMMU Stage-1 4K scatter-gather IOVA helpers in dbyvenus.c */
+BOOLEAN VenusSmmuIsStage1(VOID);
+BOOLEAN VenusSmmuMapPfns(const PFN_NUMBER *pfns, ULONG numPages, ULONG *outIova);
+BOOLEAN VenusSmmuMapMdl(PMDL mdl, ULONG byteSize, ULONG *outIova);
+VOID    VenusSmmuUnmapIova(ULONG iova, ULONG byteSize);
+
 /* Decoder session engine in venus_dec.c */
 VOID     VenusDecInit(VOID);
 VOID     VenusDecCleanupAll(VOID);

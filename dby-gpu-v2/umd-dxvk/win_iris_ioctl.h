@@ -26,6 +26,7 @@
 /* Zero-Copy GPU DMA-BUF Decode IOCTLs (V4L2_MEMORY_DMABUF equivalent: 0 CPU pixel copy, 64B output) */
 #define IOCTL_IRIS_ATTACH_GPU_BUFS      0x00222020U
 #define IOCTL_IRIS_DECODE_ZC            0x00222024U
+#define IOCTL_IRIS_ATTACH_GPU_BUFS_VA   0x00222028U
 
 /* Codec enum matching enum qcom_iris_codec */
 #define IRIS_CODEC_H264                 0U
@@ -146,6 +147,13 @@ typedef struct _WIN_IRIS_ATTACH_BUFS_REQ {
     uint32_t gem_handles[IRIS_ZC_MAX_BUFS]; /* Adreno740 GEM BO handles owned by caller process */
     uint32_t buf_sizes[IRIS_ZC_MAX_BUFS];   /* Byte sizes (>= required output_size, 4KB-aligned) */
 } WIN_IRIS_ATTACH_BUFS_REQ;
+
+typedef struct _WIN_IRIS_ATTACH_BUFS_VA_REQ {
+    uint32_t session_handle;
+    uint32_t buf_count;                     /* 2..IRIS_ZC_MAX_BUFS */
+    uint64_t user_vas[IRIS_ZC_MAX_BUFS];    /* 4KB-aligned host-visible mapped GPU VkBuffer VAs */
+    uint32_t buf_sizes[IRIS_ZC_MAX_BUFS];   /* Byte sizes (>= required output_size, 4KB-aligned) */
+} WIN_IRIS_ATTACH_BUFS_VA_REQ;
 
 typedef struct _WIN_IRIS_ATTACH_BUFS_RESP {
     int32_t  status;                        /* 0 = OK, negative = -errno */

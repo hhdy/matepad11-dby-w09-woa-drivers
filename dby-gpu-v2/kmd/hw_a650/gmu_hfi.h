@@ -49,9 +49,13 @@ ULONG   GmuHfiGetCurrentPerfIndex(VOID);
 ULONG   GmuHfiGetCurrentFreqKhz(VOID);
 VOID    GmuDcvsStart(VOID);
 VOID    GmuDcvsStop(VOID);
+VOID    GmuDcvsSetGpuMmio(volatile UCHAR *GpuMmio, volatile UCHAR *GpuccMmio);
 VOID    GmuDcvsNotifySubmit(VOID);
 VOID    GmuDcvsNotifyFState(ULONG FState);
+VOID    GmuDcvsSetFStateSync(ULONG FState);
 VOID    GmuDcvsSetSuspended(BOOLEAN Suspended);
+LONG    GmuDcvsGetTempMc(VOID);
+ULONG   GmuDcvsGetCoolState(VOID);
 VOID    GmuDcvsGetStats(ULONG *PerfIndex, ULONG *FreqKhz, ULONG *BoostCount, ULONG *IdleCount, ULONG *SubmitSeq);
 VOID    GmuDcvsGetPowerStats(ULONG *FState, ULONG *FStateTransitions, ULONG *Suspended, ULONG *HfiFails);
 
@@ -59,3 +63,4 @@ VOID    GmuDcvsGetPowerStats(ULONG *FState, ULONG *FStateTransitions, ULONG *Sus
 extern VOID (*g_HfiPollHook)(PVOID Context);
 extern PVOID g_HfiPollContext;
 extern ULONG g_HfiDdrLevel;     // Q1b: 0 = bw table "off" only, 1 = + DDR level voted with the GPU freq
+extern ULONG g_GmuIfpcEnable;   // 0x054D: opt-in SM8250 GMU IFPC hardware power collapse (default 0)

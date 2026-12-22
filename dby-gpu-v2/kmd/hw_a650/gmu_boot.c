@@ -258,11 +258,14 @@ BOOLEAN GmuBoot(GMU_CONTEXT *gmu, const UCHAR *Image, ULONG Length)
     GmuWrite(gmu->Mmio, GMU_PWR_COL_CP_MSG,
              gmu->LogGmuAddress | (gmu->LogSize / PAGE_SIZE - 1));
 
-    // Idle level ACTIVE: write-back buffers off, no power collapse, RPMh votes on.
+    // Idle level ACTIVE (or opt-in IFPC): write-back buffers off, RPMh votes on.
+    extern ULONG g_GmuIfpcEnable;
+    ULONG ifcVal = (g_GmuIfpcEnable != 0u) ? GMU_PWR_COL_IFC_IFPC : GMU_PWR_COL_IFC_ACTIVE;
     GmuWrite(gmu->Mmio, GMU_SYS_BUS_CONFIG, 1);
     GmuWrite(gmu->Mmio, GMU_ICACHE_CONFIG, 1);
     GmuWrite(gmu->Mmio, GMU_DCACHE_CONFIG, 1);
-    GmuWrite(gmu->Mmio, GMU_PWR_COL_INTER_FRAME_CTRL, GMU_PWR_COL_IFC_ACTIVE);
+    GmuWrite(gmu->Mmio, GMU_PWR_COL_INTER_FRAME_CTRL, ifcVal);
+    gmu->Log(gmu->LogContext, "gmu ifpc ctrl", ifcVal);
     value = GmuRead(gmu->Mmio, GMU_RPMH_CTRL);
     GmuWrite(gmu->Mmio, GMU_RPMH_CTRL, value |
              GMU_RPMH_INTERFACE_ENABLE | GMU_RPMH_LLC_VOTE_ENABLE |

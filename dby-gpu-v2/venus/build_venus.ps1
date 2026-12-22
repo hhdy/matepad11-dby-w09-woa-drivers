@@ -10,7 +10,7 @@ New-Item -ItemType Directory -Force $objd,$pkg | Out-Null
 $vcBin = 'D:\\VSBuildTools\\VC\\Tools\\MSVC\\14.44.35207\\bin\\Hostx64\\arm64'
 $kit   = 'C:\\Program Files (x86)\\Windows Kits\\10'
 $ver   = '10.0.26100.0'
-$inc   = @("$kit\\Include\\$ver\\km", "$kit\\Include\\$ver\\km\\crt", "$kit\\Include\\$ver\\shared", $venus, "$v2\\ref\\Adreno740-D3D11-DXVK")
+$inc   = @("$kit\\Include\\$ver\\km", "$kit\\Include\\$ver\\km\\crt", "$kit\\Include\\$ver\\shared", $venus, "$v2\\umd-dxvk")
 $defs  = @('_ARM64_', 'ARM64', '_WIN64', 'STD_CALL', 'CONDITION_HANDLING=1', 'NT_INST=0',
     'WIN32=100', '_NT1X_=100', 'WINNT=1', '_WIN32_WINNT=0x0A00', 'WINVER=0x0A00',
     'NTDDI_VERSION=0x0A000008', 'POOL_NX_OPTIN=1', '_USE_DECLSPECS_FOR_SAL=1')
@@ -45,7 +45,7 @@ $signtool = "$kit\\bin\\$ver\\x64\\signtool.exe"
 if ($LASTEXITCODE -ne 0) { throw 'sign failed' }
 
 # Also build user-mode test_venus_info.exe and test_venus_dec.exe
-$umInc = @("$kit\\Include\\$ver\\ucrt", "$kit\\Include\\$ver\\um", "$kit\\Include\\$ver\\shared", "D:\\VSBuildTools\\VC\\Tools\\MSVC\\14.44.35207\\include", "$v2\\ref\\Adreno740-D3D11-DXVK")
+$umInc = @("$kit\\Include\\$ver\\ucrt", "$kit\\Include\\$ver\\um", "$kit\\Include\\$ver\\shared", "D:\\VSBuildTools\\VC\\Tools\\MSVC\\14.44.35207\\include", "$v2\\umd-dxvk")
 $umLib = @("$kit\\Lib\\$ver\\ucrt\\arm64", "$kit\\Lib\\$ver\\um\\arm64", "D:\\VSBuildTools\\VC\\Tools\\MSVC\\14.44.35207\\lib\\arm64")
 $umClArgs = @('/nologo', '/O2', '/W3') + ($umInc | ForEach-Object { "/I$_" })
 & "$vcBin\\cl.exe" @umClArgs "$venus\\test_venus_info.c" "/Fe$pkg\\test_venus_info.exe" /link ($umLib | ForEach-Object { "/LIBPATH:$_" })

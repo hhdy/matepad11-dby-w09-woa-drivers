@@ -19,6 +19,7 @@ typedef struct _GPU_SMMU_MAPPING {
 typedef struct _GPU_SMMU_CONTEXT {
     volatile UCHAR *Mmio;           // GPU_SMMU_BASE
     ULONG ContextBank;              // which context bank we took
+    BOOLEAN Unpriv;                 // TRUE for GPU (PTE_AP_UNPRIV), FALSE for GMU
     ULONG StreamIndex;              // which SMR/S2CR pair we took
 
     PVOID TableVirtual;             // page table memory (contiguous)
@@ -58,5 +59,6 @@ ULONG GpuSmmuReadFarLo(GPU_SMMU_CONTEXT *Smmu);
 // v0.28: take pages out of the tables again, and make faults stall instead of terminate.
 BOOLEAN GpuSmmuUnmap(GPU_SMMU_CONTEXT *Smmu, ULONG Va, ULONG Size);
 VOID GpuSmmuSetStallOnFault(GPU_SMMU_CONTEXT *Smmu);
+VOID GpuSmmuClearStallOnFault(GPU_SMMU_CONTEXT *Smmu);
 ULONG GpuSmmuReadFsynr0(GPU_SMMU_CONTEXT *Smmu);
 ULONG GpuSmmuReadGlobalFault(GPU_SMMU_CONTEXT *Smmu, ULONG Which);  // 0 GFSR, 1 GFSYNR0, 2 GFSYNR1

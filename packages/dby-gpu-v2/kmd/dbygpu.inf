@@ -1,76 +1,89 @@
-; elishrgpu.inf - render-only WDDM 2.0 driver for the Adreno 650 on Xiaomi Pad 5 Pro (elish).
-; W1b: on a root-enumerated device (ROOT\ELISHGPU), like Microsoft's Basic Render Driver, so
-; the ACPI GPU0 device keeps the Basic Display Adapter (the screen) and no ACPI interrupt is
-; connected.  W1 (on GPU0 itself) replaced the display and reset the SoC within a second.
+; dbygpu.inf - WDDM 2.7 driver for the Adreno 650 on Huawei MatePad 11 2021 (DBY-W09 / dby).
 
 [Version]
 Signature   = "$Windows NT$"
 Class       = Display
 ClassGuid   = {4D36E968-E325-11CE-BFC1-08002BE10318}
 Provider    = %Mfg%
-DriverVer   = 11/16/2026,0.3.0.0
-CatalogFile = elishrgpu.cat
+DriverVer   = 12/21/2026,2.0.5.49
+CatalogFile = dbygpu.cat
 PnpLockdown = 1
 
 [DestinationDirs]
 DefaultDestDir = 13
-ElishGpu.Files = 13
+DbyGpu.Files = 13
+DbyGpu.UmdArm64 = 11
+DbyGpu.UmdWow = 10,SysWOW64
+DbyGpu.UmdX64 = 10,SyChpe32
 
 [SourceDisksNames]
 1 = %Disk%,,,""
 
 [SourceDisksFiles]
-elishrgpu.sys = 1
+dbygpu.sys = 1
+dby_d3d11umd.dll = 1
+dby_d3d11umd_x64.dll = 1
+dby_d3d11umd_x86.dll = 1
+vulkan_freedreno.dll = 1
+vulkan_freedreno_icd.json = 1
 
 [Manufacturer]
-%Mfg% = ElishGpu.Models, NT$ARCH$.10.0...19041
+%Mfg% = DbyGpu.Models, NT$ARCH$.10.0...19041
 
-[ElishGpu.Models.NT$ARCH$.10.0...19041]
-%DeviceName% = ElishGpu_Inst, ROOT\ELISHGPU
+[DbyGpu.Models.NT$ARCH$.10.0...19041]
+%DeviceName% = DbyGpu_Inst, ROOT\DBYGPU
 
-[ElishGpu_Inst]
-FeatureScore = F8
-CopyFiles    = ElishGpu.Files
-AddReg       = ElishGpu_AddReg
+[DbyGpu_Inst]
+FeatureScore = CA
+CopyFiles    = DbyGpu.Files, DbyGpu.UmdArm64, DbyGpu.UmdWow
+AddReg       = DbyGpu_AddReg
 
-[ElishGpu.Files]
-elishrgpu.sys
+[DbyGpu.Files]
+dbygpu.sys
 
-[ElishGpu_AddReg]
+[DbyGpu.UmdArm64]
+dby_d3d11umd.dll,,,0x00004000
+dby_d3d11umd_x64.dll,,,0x00004000
+vulkan_freedreno.dll,,,0x00004000
+vulkan_freedreno_icd.json,,,0x00004000
+
+[DbyGpu.UmdWow]
+dby_d3d11umd_x86.dll,,,0x00004000
+
+[DbyGpu_AddReg]
 HKR,, HardwareInformation.AdapterString, %REG_BINARY%, 41,00,64,00,72,00,65,00,6E,00,6F,00,20,00,36,00,35,00,30,00,00,00
 HKR,, HardwareInformation.ChipType,      %REG_BINARY%, 41,00,36,00,35,00,30,00,00,00
-HKR,, HardwareInformation.MemorySize,    %REG_DWORD%,  0
-; W1g: dxgkrnl 22621 DpiGetAdapterInfo fails adapter init when UserModeDriverName is missing
-; (the first value it reads; the adapter was stopped right after StartDevice, Code 43).
-; elishumd.dll does not exist yet (W3); the D3D runtime just fails on this adapter.
-HKR,, UserModeDriverName,    %REG_MULTI_SZ%, elishumd.dll
-HKR,, UserModeDriverNameWow, %REG_MULTI_SZ%, elishumd.dll
-; W2b6: dxgkrnl DpiAddDevice reads "SoftGPUAdapter" (Microsoft's interrupt-less SoftGPU test
-; drivers); without it DxgkCbSynchronizeExecution never runs the routine on a device with no
-; interrupt, so no completion reaches the scheduler (W2b2-W2b4 bugcheck 0x119 / 0x800).
+HKR,, HardwareInformation.MemorySize,    %REG_DWORD%,  0x40000000
+HKR,, HardwareInformation.qwMemorySize,  0x000B0001,   0x00,0x00,0x00,0x40,0x00,0x00,0x00,0x00
+HKR,, HardwareInformation.DacType,       0x00000000,   "Integrated RAMDAC"
+HKR,, HardwareInformation.BiosString,    0x00000000,   "A650.DBY.2026"
+HKR,, UserModeDriverName,    %REG_MULTI_SZ%, dby_d3d11umd.dll, dby_d3d11umd.dll, dby_d3d11umd.dll, dby_d3d11umd.dll
+HKR,, UserModeDriverNameWow, %REG_MULTI_SZ%, dby_d3d11umd_x86.dll, dby_d3d11umd_x86.dll, dby_d3d11umd_x86.dll, dby_d3d11umd_x86.dll
+HKR,, UserModeDriverNameX64, %REG_MULTI_SZ%, dby_d3d11umd_x64.dll, dby_d3d11umd_x64.dll, dby_d3d11umd_x64.dll, dby_d3d11umd_x64.dll
+HKR,, VulkanDriverName,      %REG_MULTI_SZ%, "%11%\vulkan_freedreno_icd.json"
 HKR,, SoftGPUAdapter, %REG_DWORD%, 1
 
-[ElishGpu_Inst.HW]
-AddReg = ElishGpu_HW_AddReg
+[DbyGpu_Inst.HW]
+AddReg = DbyGpu_HW_AddReg
 
-[ElishGpu_HW_AddReg]
+[DbyGpu_HW_AddReg]
 HKR,, SoftGPUAdapter, %REG_DWORD%, 1
 
-[ElishGpu_Inst.Services]
-AddService = elishrgpu, 0x00000002, ElishGpu_Service
+[DbyGpu_Inst.Services]
+AddService = dbygpu, 0x00000002, DbyGpu_Service
 
-[ElishGpu_Service]
+[DbyGpu_Service]
 DisplayName   = %DeviceName%
 ServiceType   = 1
 StartType     = 3
 ErrorControl  = 0
 LoadOrderGroup = Video
-ServiceBinary = %13%\elishrgpu.sys
+ServiceBinary = %13%\dbygpu.sys
 
 [Strings]
-Mfg        = "elish"
-Disk       = "elish GPU driver"
-DeviceName = "Qualcomm Adreno 650 (elish)"
+Mfg        = "dby-gpu"
+Disk       = "Huawei MatePad 11 (DBY-W09) Adreno 650 GPU driver"
+DeviceName = "Qualcomm Adreno 650 (DBY-W09)"
 REG_DWORD  = 0x00010001
 REG_BINARY = 0x00000001
 REG_MULTI_SZ = 0x00010000

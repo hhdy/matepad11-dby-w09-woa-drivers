@@ -637,8 +637,9 @@ extern void APIENTRY tritonCsSetShaderResources(
 static inline void a740_consume_scanout_wait(A740D11Device *dev, A740D11Resource *res) {
     if (dev && res && res->needs_scanout_wait) {
         res->needs_scanout_wait = FALSE;
-        if (res->gem_bo != 0u) {
-            a740_wait_scanout_idle(dev, res->gem_bo, 25u);
+        /* 0x0557: pass the WDDM allocation handle, not the Turnip KMT gem_bo. */
+        if (res->base.hKMAllocation != 0u) {
+            a740_wait_scanout_idle(dev, (uint32_t)res->base.hKMAllocation, 25u);
         }
     }
 }

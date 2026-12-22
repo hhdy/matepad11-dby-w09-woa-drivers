@@ -18,6 +18,21 @@
 #include "gpu_cp.h"
 #include "dby_llcc.h"
 #include "dby_epss.h"
+#include "a650_hw_tables.h"
+
+typedef struct _DBY_CP_HANDLES {
+    BOOLEAN Valid;
+    volatile UCHAR *GpuMmio;
+    PVOID TablesVa;
+    PMDL SqeMdl;
+    PVOID SqeVa;
+    PMDL RingMdl;
+    PVOID RingVa;
+    PMDL ScratchMdl;
+    PVOID ScratchVa;
+} DBY_CP_HANDLES;
+
+DBY_CP_HANDLES g_DbyCpHandles;
 
 #define GPU_CP_TAG          'pcGe'
 
@@ -28,6 +43,7 @@
 #define GPU_VA_SQE          0x01000000u
 #define GPU_VA_RING         0x01100000u
 #define GPU_VA_SCRATCH      0x01200000u
+#define GPU_VA_RPTR_SHADOW  (GPU_VA_SCRATCH + 0x040u) // 0x054A (S-H2): 64B-aligned RPTR shadow writeback
 #define GPU_RING_SIZE       0x8000u         // 32 KB, as Linux MSM_GPU_RINGBUFFER_SZ
 #define GPU_TABLE_SIZE      0x8000u
 
@@ -37,8 +53,10 @@
 // Register dword offsets (a6xx.xml.h, v6.6).
 #define RBBM_GBIF_CLIENT_QOS_CNTL   0x0011u
 #define RBBM_GBIF_HALT              0x0016u
+#define RBBM_GBIF_HALT_ACK          0x0017u
 #define RBBM_INTERFACE_HANG_INT_CNTL 0x001Fu
 #define RBBM_INT_0_MASK             0x0038u
+#define RBBM_SW_RESET_CMD           0x0043u
 #define RBBM_INT_0_STATUS           0x0201u
 #define RBBM_STATUS                 0x0210u
 #define RBBM_PERFCTR_CNTL           0x0500u
@@ -46,6 +64,8 @@
 #define RBBM_NC_MODE_CNTL           0x0534u
 #define CP_RB_BASE                  0x0800u
 #define CP_RB_CNTL                  0x0802u
+#define CP_RB_RPTR_ADDR_LO          0x0804u
+#define CP_RB_RPTR_ADDR_HI          0x0805u
 #define CP_RB_RPTR                  0x0806u
 #define CP_RB_WPTR                  0x0807u
 #define CP_SQE_CNTL                 0x0808u
@@ -75,6 +95,7 @@
 #define UCHE_CMDQ_CONFIG            0x0E3Cu
 #define GBIF_QSB_SIDE0              0x3C03u
 #define GBIF_HALT                   0x3C45u
+#define GBIF_HALT_ACK               0x3C46u
 #define RB_NC_MODE_CNTL             0x8E08u
 #define SP_NC_MODE_CNTL             0xAE02u
 #define TPL1_NC_MODE_CNTL           0xB604u
@@ -84,9 +105,9 @@
 #define RBBM_SECVID_TSB_CNTL        0xF803u
 #define RBBM_SECVID_TSB_ADDR_MODE_CNTL 0xF810u
 
-// MSM_GPU_RB_CNTL_DEFAULT (BUFSZ ilog2(32K/8) = 12, BLKSZ ilog2(32/8) = 2) | NO_UPDATE:
-// we poll CP_RB_RPTR instead of giving the CP a shadow to write.
-#define CP_RB_CNTL_VALUE            (0x0000020Cu | (1u << 27))
+// MSM_GPU_RB_CNTL_DEFAULT (BUFSZ ilog2(32K/8) = 12, BLKSZ ilog2(32/8) = 2):
+// 0x054A (S-H2): Enable hardware RPTR shadow writeback to GPU_VA_RPTR_SHADOW (clear NO_UPDATE bit 27).
+#define CP_RB_CNTL_VALUE            0x0000020Cu
 
 // PM4 type-7 opcodes (adreno_pm4.xml.h).
 #define CP_NOP                      0x10u
@@ -124,6 +145,49 @@ static VOID GpuWrite64(GPU_CP *cp, ULONG reg, ULONGLONG value)
 {
     GpuWrite(cp, reg, (ULONG)value);
     GpuWrite(cp, reg + 1u, (ULONG)(value >> 32));
+}
+
+// 0x054A (G-H4b): Program exact upstream SM8250 a650_hwcg[] hardware clock-gating table.
+static VOID GpuCpProgramHwcg(GPU_CP *cp)
+{
+    ULONG i;
+    if (GpuRead(cp, A650_RBBM_CLOCK_CNTL_REG) == A650_RBBM_CLOCK_CNTL_ON) {
+        return;
+    }
+    for (i = 0; i < RTL_NUMBER_OF(g_A650Hwcg); i++) {
+        GpuWrite(cp, g_A650Hwcg[i].Reg, g_A650Hwcg[i].Val);
+    }
+    GpuWrite(cp, A650_RBBM_CLOCK_CNTL_REG, A650_RBBM_CLOCK_CNTL_ON);
+    KeMemoryBarrier();
+}
+
+// 0x054A (G-H4a): Program exact SM8250 a650_protect[] (count_max = 48).
+// Entries 0..37 -> slots 0..37; slots 38..46 zeroed; entry 38 (infinite range 0x1f8c0) -> slot 47.
+static VOID GpuCpProgramProtect(GPU_CP *cp)
+{
+    ULONG i;
+    const ULONG count = RTL_NUMBER_OF(g_A650Protect);
+    GpuWrite(cp, A650_CP_PROTECT_CNTL_REG, A650_CP_PROTECT_CNTL_VALUE);
+    for (i = 0; i < count - 1u; i++) {
+        GpuWrite(cp, A650_CP_PROTECT_REG_BASE + i, g_A650Protect[i]);
+    }
+    for (; i < A650_CP_PROTECT_INFINITE_SLOT; i++) {
+        GpuWrite(cp, A650_CP_PROTECT_REG_BASE + i, 0u);
+    }
+    GpuWrite(cp, A650_CP_PROTECT_REG_BASE + A650_CP_PROTECT_INFINITE_SLOT, g_A650Protect[count - 1u]);
+    KeMemoryBarrier();
+}
+
+VOID GpuCpApplyBootTables(volatile UCHAR *GpuMmio)
+{
+    GPU_CP tmp;
+    if (GpuMmio == NULL) {
+        return;
+    }
+    RtlZeroMemory(&tmp, sizeof(tmp));
+    tmp.Gpu = GpuMmio;
+    GpuCpProgramHwcg(&tmp);
+    GpuCpProgramProtect(&tmp);
 }
 
 static ULONG Pm4Parity(ULONG v)
@@ -545,6 +609,7 @@ static BOOLEAN GpuZapLoad(GPU_CP *cp, UCHAR *elf, ULONG len)
     }
     if (region == NULL) {
         cp->Log(cp->LogContext, "zap region map failed", 0);
+        MmFreeContiguousMemorySpecifyCache(md, (mdLen + 0xFFFu) & ~0xFFFu, MmNonCached);
         return FALSE;
     }
     cp->Log(cp->LogContext, "zap region pa", (ULONG)regionPa.QuadPart);
@@ -561,9 +626,12 @@ static BOOLEAN GpuZapLoad(GPU_CP *cp, UCHAR *elf, ULONG len)
         cp->Log(cp->LogContext, "zap init image failed", (ULONG)res);
         // Perhaps TZ still holds a zap from before the reboot: Linux's resume path,
         // qcom_scm_set_remote_state(SCM_GPU_ZAP_SHADER_RESUME = 0, GPU_PAS_ID).
+        if (!inRam) MmUnmapIoSpace(region, ZAP_REGION_SIZE);
+        else MmFreeContiguousMemorySpecifyCache(region, ZAP_REGION_SIZE, MmNonCached);
+        MmFreeContiguousMemorySpecifyCache(md, (mdLen + 0xFFFu) & ~0xFFFu, MmNonCached);
         if (ScmCall(cp, "scm set remote state (zap resume)", SCM_SIP_STD(1, 0x0A), 2, 0,
                     GPU_PAS_ID, 0, &res) && res == 0) {
-            cp->Log(cp->LogContext, "ZAP SHADER RESUMED BY TZ", 1);
+            cp->Log(cp, "ZAP SHADER RESUMED BY TZ", 1);
             return TRUE;
         }
         cp->Log(cp->LogContext, "zap resume failed", (ULONG)res);
@@ -572,6 +640,9 @@ static BOOLEAN GpuZapLoad(GPU_CP *cp, UCHAR *elf, ULONG len)
     if (!ScmCall(cp, "scm pas mem setup", SCM_SIP_STD(2, 2), 3, GPU_PAS_ID,
                  (ULONG64)regionPa.QuadPart, maxPa - minPa, &res) || res != 0) {
         cp->Log(cp->LogContext, "zap mem setup failed", (ULONG)res);
+        if (!inRam) MmUnmapIoSpace(region, ZAP_REGION_SIZE);
+        else MmFreeContiguousMemorySpecifyCache(region, ZAP_REGION_SIZE, MmNonCached);
+        MmFreeContiguousMemorySpecifyCache(md, (mdLen + 0xFFFu) & ~0xFFFu, MmNonCached);
         return FALSE;
     }
     RtlZeroMemory(region, maxPa - minPa);
@@ -582,11 +653,20 @@ static BOOLEAN GpuZapLoad(GPU_CP *cp, UCHAR *elf, ULONG len)
         }
     }
     KeMemoryBarrier();
+    // Unmap carveout strictly BEFORE PAS_AUTH_RESET(13) locks XPU (matches Adreno740-KMD hw.c:2237).
+    if (!inRam) {
+        MmUnmapIoSpace(region, ZAP_REGION_SIZE);
+    } else {
+        MmFreeContiguousMemorySpecifyCache(region, ZAP_REGION_SIZE, MmNonCached);
+    }
+    region = NULL;
     if (!ScmCall(cp, "scm pas auth and reset", SCM_SIP_STD(2, 5), 1, GPU_PAS_ID, 0, 0, &res) ||
         res != 0) {
         cp->Log(cp->LogContext, "zap auth and reset failed", (ULONG)res);
+        MmFreeContiguousMemorySpecifyCache(md, (mdLen + 0xFFFu) & ~0xFFFu, MmNonCached);
         return FALSE;
     }
+    MmFreeContiguousMemorySpecifyCache(md, (mdLen + 0xFFFu) & ~0xFFFu, MmNonCached);
     cp->Log(cp->LogContext, "ZAP SHADER LOADED BY TZ", 1);
     return TRUE;
 }
@@ -645,7 +725,8 @@ BOOLEAN GpuCpRun(GMU_LOG log, PVOID logContext, volatile UCHAR *smmuMmio)
     cp.Smmu.TableVirtual = tables;
     cp.Smmu.TablePhysical = MmGetPhysicalAddress(tables);
     cp.Smmu.TableSize = GPU_TABLE_SIZE;
-    cp.Smmu.ContextBank = 1;
+    cp.Smmu.ContextBank = 0;
+    cp.Smmu.Unpriv = TRUE;
     cp.Smmu.Log = log;
     cp.Smmu.LogContext = logContext;
     if (!GpuSmmuBegin(&cp.Smmu) || !GpuMapMem(&cp, &sqe, GPU_VA_SQE) ||
@@ -712,13 +793,18 @@ BOOLEAN GpuCpRun(GMU_LOG log, PVOID logContext, volatile UCHAR *smmuMmio)
         log(logContext, "cp gbif_scache_cntl1 readback", GpuRead(&cp, GBIF_SCACHE_CNTL1));
     }
     DbyEpssUnlockCpuClocks(log, logContext);
-    GpuWrite(&cp, CP_APRIV_CNTL, 0x6E);
+    GpuCpProgramHwcg(&cp);
+    log(logContext, "cp hwcg rbbm_clock_cntl readback", GpuRead(&cp, A650_RBBM_CLOCK_CNTL_REG));
+    GpuCpProgramProtect(&cp);
+    log(logContext, "cp protect slot47 readback", GpuRead(&cp, A650_CP_PROTECT_REG_BASE + A650_CP_PROTECT_INFINITE_SLOT));
+    GpuWrite(&cp, CP_APRIV_CNTL, 0x6E);     // Exact SM8250 A650 value (Linux a6xx_gpu.c: BIT(6|5|3|2|1))
     GpuWrite(&cp, RBBM_INT_0_MASK, 0);      // we poll; no interrupt goes anywhere
     log(logContext, "cp hw init done, addr mode readback", GpuRead(&cp, CP_ADDR_MODE_CNTL));
     log(logContext, "cp rb_nc_mode_cntl readback", GpuRead(&cp, RB_NC_MODE_CNTL));
 
     GpuWrite64(&cp, CP_SQE_INSTR_BASE, GPU_VA_SQE);
     GpuWrite64(&cp, CP_RB_BASE, GPU_VA_RING);
+    GpuWrite64(&cp, CP_RB_RPTR_ADDR_LO, GPU_VA_RPTR_SHADOW);
     GpuWrite(&cp, CP_RB_CNTL, CP_RB_CNTL_VALUE);
     log(logContext, "cp sqe base readback", GpuRead(&cp, CP_SQE_INSTR_BASE));
     log(logContext, "cp rb base readback", GpuRead(&cp, CP_RB_BASE));
@@ -897,13 +983,200 @@ BOOLEAN GpuCpRun(GMU_LOG log, PVOID logContext, volatile UCHAR *smmuMmio)
             GpuFillOnce(&cp, rb, &wptr, GPU_VA_TARGET_A, seqnoVa, 0x55, &targetA, 0x88776655u);
             log(logContext, "fill A2 rbbm status at end", GpuRead(&cp, RBBM_STATUS));
         }
+        // Bring-up succeeded: clear permanent stall-on-fault (CFCFG=0, CFRE=1, CFIE=1) so any
+        // future stray transaction terminates cleanly instead of deadlocking the AXI bus.
+        GpuSmmuClearStallOnFault(&cp.Smmu);
     }
 
 out:
+    /* 0x0549 (G-C6): Persist live CP/SMMU handles for D3/D0 and TDR recovery. */
+    if (ok) {
+        g_DbyCpHandles.Valid      = TRUE;
+        g_DbyCpHandles.GpuMmio    = cp.Gpu;
+        g_DbyCpHandles.TablesVa   = tables;
+        g_DbyCpHandles.SqeMdl     = sqe.Mdl;
+        g_DbyCpHandles.SqeVa      = sqe.Virtual;
+        g_DbyCpHandles.RingMdl    = ring.Mdl;
+        g_DbyCpHandles.RingVa     = ring.Virtual;
+        g_DbyCpHandles.ScratchMdl = scratch.Mdl;
+        g_DbyCpHandles.ScratchVa  = scratch.Virtual;
+    }
     // Deliberately no teardown: on success the CP keeps the ring; on failure, freeing
     // memory the GPU might still fetch from would be worse than leaking it.
     if (file != NULL) {
         ExFreePoolWithTag(file, GPU_CP_TAG);
+    }
+    return ok;
+}
+
+BOOLEAN GpuCpHardReset(
+    GMU_LOG log,
+    PVOID logContext,
+    volatile UCHAR *gpuMmio,
+    volatile ULONG *ringVa,
+    volatile ULONG *scratchVa,
+    ULONG *outWptr)
+{
+    GPU_CP cp;
+    ULONG i, wptr = 0u, seqnoVa = GPU_VA_SCRATCH + 0x100u;
+    volatile ULONG *rb;
+    BOOLEAN ok = FALSE;
+
+    if (gpuMmio == NULL || ringVa == NULL || scratchVa == NULL || outWptr == NULL) {
+        return FALSE;
+    }
+    RtlZeroMemory(&cp, sizeof(cp));
+    cp.Log = log;
+    cp.LogContext = logContext;
+    cp.Gpu = gpuMmio;
+
+    if (log != NULL) {
+        log(logContext, "cp hard reset: begin", GpuRead(&cp, RBBM_STATUS));
+    }
+
+    // 1. Quiesce GBIF transactions before asserting RBBM_SW_RESET_CMD.
+    GpuWrite(&cp, GBIF_HALT, 0x3u);
+    GpuWrite(&cp, RBBM_GBIF_HALT, 0x1u);
+    KeMemoryBarrier();
+    for (i = 0; i < 200u; i++) {
+        if ((GpuRead(&cp, GBIF_HALT_ACK) & 0x3u) == 0x3u &&
+            (GpuRead(&cp, RBBM_GBIF_HALT_ACK) & 0x1u) != 0u) {
+            break;
+        }
+        KeStallExecutionProcessor(100);
+    }
+
+    // 2. Pulse RBBM_SW_RESET_CMD (exact SM8250 A650 offset 0x0043).
+    GpuWrite(&cp, RBBM_SW_RESET_CMD, 1u);
+    KeMemoryBarrier();
+    KeStallExecutionProcessor(200);
+    GpuWrite(&cp, RBBM_SW_RESET_CMD, 0u);
+    KeMemoryBarrier();
+    KeStallExecutionProcessor(200);
+
+    // 3. Release GBIF halt and re-program exact A650 hardware init table.
+    GpuWrite(&cp, GBIF_HALT, 0u);
+    GpuWrite(&cp, RBBM_GBIF_HALT, 0u);
+    KeMemoryBarrier();
+    GpuWrite(&cp, RBBM_SECVID_TSB_CNTL, 0u);
+    GpuWrite64(&cp, RBBM_SECVID_TSB_TRUSTED_BASE, 0ull);
+    GpuWrite(&cp, RBBM_SECVID_TSB_TRUSTED_SIZE, 0u);
+    GpuWrite(&cp, CP_ADDR_MODE_CNTL, 1u);
+    GpuWrite(&cp, VSC_ADDR_MODE_CNTL, 1u);
+    GpuWrite(&cp, UCHE_ADDR_MODE_CNTL, 1u);
+    GpuWrite(&cp, RBBM_SECVID_TSB_ADDR_MODE_CNTL, 1u);
+    for (i = 0; i < 4u; i++) {
+        GpuWrite(&cp, GBIF_QSB_SIDE0 + i, 0x00071620u);
+    }
+    GpuWrite(&cp, RBBM_GBIF_CLIENT_QOS_CNTL, 0x3u);
+    GpuWrite(&cp, RBBM_PERFCTR_GPU_BUSY_MASKED, 0xFFFFFFFFu);
+    GpuWrite64(&cp, UCHE_WRITE_RANGE_MAX, 0x0001FFFFFFFFFFC0ull);
+    GpuWrite64(&cp, UCHE_TRAP_BASE, 0x0001FFFFFFFFF000ull);
+    GpuWrite64(&cp, UCHE_WRITE_THRU_BASE, 0x0001FFFFFFFFF000ull);
+    GpuWrite(&cp, UCHE_FILTER_CNTL, 0x804u);
+    GpuWrite(&cp, UCHE_CACHE_WAYS, 0x4u);
+    GpuWrite(&cp, CP_ROQ_THRESHOLDS_2, 0x02000140u);
+    GpuWrite(&cp, CP_ROQ_THRESHOLDS_1, 0x8040362Cu);
+    GpuWrite(&cp, CP_MEM_POOL_SIZE, 128u);
+    GpuWrite(&cp, CP_AHB_CNTL, 0x1u);
+    GpuWrite(&cp, RBBM_PERFCTR_CNTL, 0x1u);
+    GpuWrite(&cp, UCHE_MODE_CNTL, 0x00600000u);
+    GpuWrite64(&cp, UCHE_GMEM_RANGE_MIN, 0x00100000ull);
+    GpuWrite64(&cp, UCHE_GMEM_RANGE_MAX, 0x001FFFFFull);
+    GpuWrite(&cp, UCHE_CMDQ_CONFIG, 0x00066906u);
+    GpuWrite(&cp, RBBM_NC_MODE_CNTL, 0x00000001u);
+    GpuWrite(&cp, RB_NC_MODE_CNTL,   0x00000816u);
+    GpuWrite(&cp, TPL1_NC_MODE_CNTL, 0x00000006u);
+    GpuWrite(&cp, SP_NC_MODE_CNTL,   0x00000026u);
+    GpuWrite(&cp, RBBM_INTERFACE_HANG_INT_CNTL, 0x401FFFFFu);
+    GpuWrite(&cp, UCHE_CLIENT_PF, 0x1u);
+    if (DbyLlcIsGpuActive()) {
+        ULONG scacheCntl0 = GpuRead(&cp, GBIF_SCACHE_CNTL0);
+        GpuWrite(&cp, GBIF_SCACHE_CNTL1, DbyLlcGbifCntl1Val(SM8250_LLCC_SLICE_GPU));
+        scacheCntl0 = (scacheCntl0 & ~((0x1Fu << 10) | (1u << 8))) |
+                      DbyLlcGbifCntl0Val(SM8250_LLCC_SLICE_GPU);
+        GpuWrite(&cp, GBIF_SCACHE_CNTL0, scacheCntl0);
+    }
+    GpuCpProgramHwcg(&cp);
+    GpuCpProgramProtect(&cp);
+    GpuWrite(&cp, CP_APRIV_CNTL, 0x6Eu);
+    GpuWrite(&cp, RBBM_INT_0_MASK, 0u);
+
+    // 4. Re-bind SQE and Ring 0 at WPTR=0 with RPTR shadow writeback and restart SQE.
+    scratchVa[0x040u / 4u] = 0u;
+    GpuWrite64(&cp, CP_SQE_INSTR_BASE, GPU_VA_SQE);
+    GpuWrite64(&cp, CP_RB_BASE, GPU_VA_RING);
+    GpuWrite64(&cp, CP_RB_RPTR_ADDR_LO, GPU_VA_RPTR_SHADOW);
+    GpuWrite(&cp, CP_RB_CNTL, CP_RB_CNTL_VALUE);
+    GpuWrite(&cp, CP_RB_WPTR, 0u);
+    KeMemoryBarrier();
+    GpuWrite(&cp, CP_SQE_CNTL, 1u);
+    KeStallExecutionProcessor(1000);
+
+    // 5. Emit CP_ME_INIT + CP_MEM_WRITE self-check + optional CP_SET_SECURE_MODE(0) + CCU sysmem.
+    rb = ringVa;
+    scratchVa[0] = 0u;
+    rb[wptr++] = Pkt7(CP_ME_INIT, 8u);
+    rb[wptr++] = 0x0000002Fu;
+    rb[wptr++] = 0x00000003u;
+    rb[wptr++] = 0x20000000u;
+    rb[wptr++] = 0x00000000u;
+    rb[wptr++] = 0x00000000u;
+    rb[wptr++] = 0x00000000u;
+    rb[wptr++] = 0x00000000u;
+    rb[wptr++] = 0x00000000u;
+    rb[wptr++] = Pkt7(CP_MEM_WRITE, 3u);
+    rb[wptr++] = GPU_VA_SCRATCH;
+    rb[wptr++] = 0u;
+    rb[wptr++] = GPU_MAGIC;
+    if (GpuRead(&cp, RBBM_SECVID_TRUST_CNTL) != 0u) {
+        rb[wptr++] = Pkt7(CP_SET_SECURE_MODE, 1u);
+        rb[wptr++] = 0u;
+    }
+    // 0x054C: Match EgHwAttach / 6S Pro hw.c parity - after GpuCpProgramProtect(),
+    // emit CP_SET_PROTECTED_MODE(0) so kernel ring commands run privileged while
+    // CP_APRIV_CNTL=0x6Eu enforces CP_PROTECT inside IB1/IB2.
+    rb[wptr++] = Pkt7(0x5Fu, 1u);
+    rb[wptr++] = 0u;
+    rb[wptr++] = Pkt7(0x46u, 4u);           // PC_CCU_FLUSH_COLOR_TS
+    rb[wptr++] = 0x1Du;
+    rb[wptr++] = seqnoVa;
+    rb[wptr++] = 0u;
+    rb[wptr++] = 0u;
+    rb[wptr++] = Pkt7(0x46u, 4u);           // PC_CCU_FLUSH_DEPTH_TS
+    rb[wptr++] = 0x1Cu;
+    rb[wptr++] = seqnoVa;
+    rb[wptr++] = 0u;
+    rb[wptr++] = 0u;
+    rb[wptr++] = Pkt7(0x46u, 1u);           // PC_CCU_INVALIDATE_COLOR
+    rb[wptr++] = 0x19u;
+    rb[wptr++] = Pkt7(0x46u, 1u);           // PC_CCU_INVALIDATE_DEPTH
+    rb[wptr++] = 0x18u;
+    rb[wptr++] = Pkt7(0x26u, 0u);           // CP_WAIT_FOR_IDLE
+    rb[wptr++] = Pkt4(0x8E07u, 1u);         // RB_CCU_CNTL
+    rb[wptr++] = 0x18000000u;
+    rb[wptr++] = Pkt4(0x8E04u, 1u);         // RB_DBG_ECO_CNTL
+    rb[wptr++] = 0x04100000u;
+    rb[wptr++] = Pkt7(0x26u, 0u);           // CP_WAIT_FOR_IDLE
+    KeMemoryBarrier();
+    GpuWrite(&cp, CP_RB_WPTR, wptr);
+
+    if (GpuCpWaitRptr(&cp, wptr, 500u)) {
+        for (i = 0; i < 50u && scratchVa[0] != GPU_MAGIC; i++) {
+            KeStallExecutionProcessor(100);
+        }
+        ok = (scratchVa[0] == GPU_MAGIC);
+    }
+    if (ok) {
+        // Re-program GMEM window & CMDQ config after CP_SET_SECURE_MODE(0).
+        GpuWrite64(&cp, UCHE_GMEM_RANGE_MIN, 0x00100000ull);
+        GpuWrite64(&cp, UCHE_GMEM_RANGE_MAX, 0x001FFFFFull);
+        GpuWrite(&cp, UCHE_CMDQ_CONFIG, 0x00066906u);
+        *outWptr = wptr;
+    }
+    if (log != NULL) {
+        log(logContext, ok ? "cp hard reset: OK, wptr" : "cp hard reset: FAILED, rptr",
+            ok ? wptr : GpuRead(&cp, CP_RB_RPTR));
     }
     return ok;
 }

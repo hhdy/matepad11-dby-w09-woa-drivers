@@ -62,6 +62,7 @@ struct A740PendingDpbSlot {
 struct A740VideoZcSlot {
     VkBuffer       vkBuf;
     VkDeviceMemory vkMem;
+    void          *mappedPtr;
     uint32_t       gemHandle;
     uint32_t       size;
     void          *dxvkBuf;
@@ -677,6 +678,10 @@ static void a740_video_zc_destroy_vk_slots(A740D11Device *dev, A740VideoZcSlot *
             dev->vk_DestroyBuffer(dev->vk_dev, slots[i].vkBuf, NULL);
             slots[i].vkBuf = VK_NULL_HANDLE;
         }
+        if (slots[i].mappedPtr && slots[i].vkMem != VK_NULL_HANDLE && dev->vk_UnmapMemory) {
+            dev->vk_UnmapMemory(dev->vk_dev, slots[i].vkMem);
+            slots[i].mappedPtr = NULL;
+        }
         if (slots[i].vkMem != VK_NULL_HANDLE && dev->vk_FreeMemory) {
             dev->vk_FreeMemory(dev->vk_dev, slots[i].vkMem, NULL);
             slots[i].vkMem = VK_NULL_HANDLE;
@@ -881,9 +886,13 @@ static HRESULT a740_video_zc_alloc_and_attach(
     A740VideoZcSlot newSlots[IRIS_ZC_MAX_BUFS];
     memset(newSlots, 0, sizeof(newSlots));
     WIN_IRIS_ATTACH_BUFS_REQ attachReq = {};
+    WIN_IRIS_ATTACH_BUFS_VA_REQ attachVaReq = {};
     WIN_IRIS_ATTACH_BUFS_RESP attachResp = {};
     attachReq.session_handle = dec->sessionHandle;
     attachReq.buf_count      = cnt;
+    attachVaReq.session_handle = dec->sessionHandle;
+    attachVaReq.buf_count      = cnt;
+    bool allMapped = (dev->vk_MapMemory != NULL);
 
     HRESULT hr = S_OK;
     for (uint32_t i = 0; i < cnt; i++) {
@@ -972,9 +981,19 @@ static HRESULT a740_video_zc_alloc_and_attach(
             break;
         }
 
+        void *mappedPtr = NULL;
+        if (allMapped) {
+            if (dev->vk_MapMemory(dev->vk_dev, vkMem, 0, VK_WHOLE_SIZE, 0, &mappedPtr) != VK_SUCCESS || !mappedPtr) {
+                mappedPtr = NULL;
+                allMapped = false;
+            }
+        }
+
         void *dxvkBuf = NULL;
         hr = DXVK_ImportVideoBuffer(dev->base.pDev1, vkBuf, alignedSize, &dxvkBuf);
         if (FAILED(hr) || !dxvkBuf) {
+            if (mappedPtr && dev->vk_UnmapMemory)
+                dev->vk_UnmapMemory(dev->vk_dev, vkMem);
             dev->vk_FreeMemory(dev->vk_dev, vkMem, NULL);
             dev->vk_DestroyBuffer(dev->vk_dev, vkBuf, NULL);
             hr = FAILED(hr) ? hr : E_FAIL;
@@ -983,19 +1002,33 @@ static HRESULT a740_video_zc_alloc_and_attach(
 
         newSlots[i].vkBuf     = vkBuf;
         newSlots[i].vkMem     = vkMem;
+        newSlots[i].mappedPtr = mappedPtr;
         newSlots[i].gemHandle = (uint32_t)(uintptr_t)rawH;
         newSlots[i].size      = alignedSize;
         newSlots[i].dxvkBuf   = dxvkBuf;
         attachReq.gem_handles[i] = newSlots[i].gemHandle;
         attachReq.buf_sizes[i]   = alignedSize;
+        attachVaReq.user_vas[i]  = (uint64_t)(uintptr_t)mappedPtr;
+        attachVaReq.buf_sizes[i] = alignedSize;
     }
 
     if (SUCCEEDED(hr)) {
         DWORD retBytes = 0;
-        BOOL ok = DeviceIoControl(dec->hDev, IOCTL_IRIS_ATTACH_GPU_BUFS,
-                                  &attachReq, sizeof(attachReq),
-                                  &attachResp, sizeof(attachResp),
-                                  &retBytes, NULL);
+        BOOL ok = FALSE;
+        if (allMapped) {
+            ok = DeviceIoControl(dec->hDev, IOCTL_IRIS_ATTACH_GPU_BUFS_VA,
+                                 &attachVaReq, sizeof(attachVaReq),
+                                 &attachResp, sizeof(attachResp),
+                                 &retBytes, NULL);
+        }
+        if (!ok || retBytes < sizeof(attachResp) || attachResp.status != 0) {
+            memset(&attachResp, 0, sizeof(attachResp));
+            retBytes = 0;
+            ok = DeviceIoControl(dec->hDev, IOCTL_IRIS_ATTACH_GPU_BUFS,
+                                 &attachReq, sizeof(attachReq),
+                                 &attachResp, sizeof(attachResp),
+                                 &retBytes, NULL);
+        }
         if (!ok || retBytes < sizeof(attachResp) || attachResp.status != 0) {
             A740_WARN("d3d11video: IOCTL_IRIS_ATTACH_GPU_BUFS failed ok=%d st=%d err=%lu",
                       (int)ok, attachResp.status, (unsigned long)GetLastError());

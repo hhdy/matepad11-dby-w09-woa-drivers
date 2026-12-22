@@ -16,6 +16,19 @@ extern VOID ElishSmc(ULONG64 *regs);
 #define SMMU_S2CR_TYPE_BYPASS   (1u << 16) /* ARM SMMUv2: 0=TRANS, 1=BYPASS, 2=FAULT */
 #define SMMU_CBAR_S1_S2_BYPASS  (1u << 16) /* Stage-1 trans (M=0 -> bypass), Stage-2 bypass */
 
+/* SM8250 Apps SMMU AArch64 4KB Stage-1 translation (matches verified dbygpu.c MDSS CB) */
+#define VENUS_SMMU_PTE_L1_BLOCK_NC  0x0060000000000641ull
+#define VENUS_SMMU_PTE_L3_PAGE_NC   0x0060000000000643ull
+#define VENUS_SMMU_TCR_39B_NC       0x80802019u
+#define VENUS_SMMU_TCR2_36B         0x00038011u
+#define VENUS_SMMU_SCTLR_S1         0x00001167u
+#define VENUS_IOVA_BASE             0x40000000u /* L1[1]: 1 GiB scatter-gather aperture */
+#define VENUS_IOVA_SIZE             0x40000000u /* 0x40000000..0x7FFFFFFF */
+#define VENUS_IOVA_CHUNK_SHIFT      16u         /* 64 KiB IOVA granularity */
+#define VENUS_IOVA_CHUNK_SIZE       (1u << VENUS_IOVA_CHUNK_SHIFT)
+#define VENUS_IOVA_NUM_CHUNKS       (VENUS_IOVA_SIZE >> VENUS_IOVA_CHUNK_SHIFT)
+#define VENUS_IOVA_BITMAP_WORDS     (VENUS_IOVA_NUM_CHUNKS / 32u)
+
 typedef struct _ELF32_PHDR {
     ULONG Type;
     ULONG Offset;
@@ -48,6 +61,20 @@ static ULONG           g_sfrOffset = 0;
 static HANDLE          g_logFile = NULL;
 static ULONG           g_logOffset = 0;
 UCHAR                  g_hfiRxBuf[16384];
+
+/* Venus SMMU Stage-1 4K page table & IOVA allocator state */
+static BOOLEAN         g_smmuStage1 = FALSE;
+static ULONG           g_smmuCbIdx = 0xFFFFFFFFu;
+static ULONG           g_smmuCbOff = 0;
+static ULONGLONG      *g_smmuL1Va = NULL;
+static ULONGLONG       g_smmuL1Pa = 0;
+static ULONGLONG      *g_smmuL2Va = NULL;
+static ULONGLONG       g_smmuL2Pa = 0;
+static ULONGLONG      *g_smmuL3Va[512];
+static ULONGLONG       g_smmuL3Pa[512];
+static ULONG           g_smmuIovaBitmap[VENUS_IOVA_BITMAP_WORDS];
+static FAST_MUTEX      g_smmuLock;
+static BOOLEAN         g_smmuLockInit = FALSE;
 
 static __forceinline ULONG RegRd(volatile UCHAR *b, ULONG o)
 {
@@ -145,6 +172,11 @@ static BOOLEAN VenusInitHfiQueues(VOID)
     high.QuadPart = 0x9BFFFFFFull; /* Strictly below SM8250 Venus dma_mask (0xD9000000) */
     boundary.QuadPart = 0;
     g_hfiAlloc = MmAllocateContiguousMemorySpecifyCache(g_hfiAllocSize, low, high, boundary, MmNonCached);
+    if (g_hfiAlloc == NULL) {
+        low.QuadPart = 0x80000000ull;
+        high.QuadPart = 0xD8FFFFFFull;
+        g_hfiAlloc = MmAllocateContiguousMemorySpecifyCache(g_hfiAllocSize, low, high, boundary, MmNonCached);
+    }
     if (g_hfiAlloc == NULL) {
         VLog("[hfi] alloc shared queues (%u bytes) failed\r\n", g_hfiAllocSize);
         return FALSE;
@@ -688,8 +720,8 @@ static BOOLEAN VenusPowerUpClocks(VOID)
             ULONG t;
             RegWr(g_videocc, VIDEO_CC_PLL0 + 0x00u, 0x0u);          /* PLL_MODE = 0 (off) */
             RegWr(g_videocc, VIDEO_CC_PLL0 + 0x38u, 0x0u);          /* OPMODE = 0 (standby) */
-            RegWr(g_videocc, VIDEO_CC_PLL0 + 0x04u, 0x00440025u);   /* CAL_L=0x44, L_VAL=0x25 (720 MHz) */
-            RegWr(g_videocc, VIDEO_CC_PLL0 + 0x08u, 0x8000u);       /* ALPHA_VAL = 0x8000 */
+            RegWr(g_videocc, VIDEO_CC_PLL0 + 0x04u, 0x00440034u);   /* CAL_L=0x44, L_VAL=0x34 (1014 MHz NOM) */
+            RegWr(g_videocc, VIDEO_CC_PLL0 + 0x08u, 0xD000u);       /* ALPHA_VAL = 0xD000 (19.2 * 52.8125 = 1014 MHz) */
             RegWr(g_videocc, VIDEO_CC_PLL0 + 0x0Cu, 0x00000001u);   /* USER_CTL: PLLOUT_MAIN */
             RegWr(g_videocc, VIDEO_CC_PLL0 + 0x10u, 0x00000805u);   /* USER_CTL_U */
             RegWr(g_videocc, VIDEO_CC_PLL0 + 0x18u, 0x20485699u);   /* CONFIG_CTL */
@@ -740,6 +772,262 @@ static BOOLEAN VenusPowerUpClocks(VOID)
 
     g_info.videocc_fail = fail;
     return fail == 0;
+}
+
+static VOID VenusSmmuTlbiCb(VOID)
+{
+    ULONG n;
+    if (!g_smmu || !g_smmuStage1) {
+        return;
+    }
+    RegWr(g_smmu, g_smmuCbOff + 0x618u, 0u); /* CB_TLBIALL */
+    RegWr(g_smmu, g_smmuCbOff + 0x7F0u, 0u); /* CB_TLBSYNC */
+    for (n = 0; n < 100000u; n++) {
+        if ((RegRd(g_smmu, g_smmuCbOff + 0x7F4u) & 1u) == 0u) {
+            break;
+        }
+    }
+}
+
+static VOID VenusSmmuTlbiGlobal(VOID)
+{
+    ULONG n;
+    if (!g_smmu) {
+        return;
+    }
+    RegWr(g_smmu, 0x007Cu, 0u); /* TLBIALLNSNH */
+    RegWr(g_smmu, 0x0070u, 0u); /* TLBGSYNC */
+    for (n = 0; n < 100000u; n++) {
+        if ((RegRd(g_smmu, 0x0074u) & 1u) == 0u) {
+            break;
+        }
+    }
+}
+
+static BOOLEAN VenusSmmuAllocTablePage(ULONGLONG **outVa, ULONGLONG *outPa)
+{
+    PHYSICAL_ADDRESS lo, hi, bound, pa;
+    ULONGLONG *va;
+
+    lo.QuadPart = 0x0ll;
+    hi.QuadPart = 0xFFFFFFFFFll; /* 36-bit PA (covers all 12 GB RAM) */
+    bound.QuadPart = 0;
+    va = (ULONGLONG *)MmAllocateContiguousMemorySpecifyCache(PAGE_SIZE, lo, hi, bound, MmWriteCombined);
+    if (va == NULL) {
+        return FALSE;
+    }
+    RtlZeroMemory(va, PAGE_SIZE);
+    KeMemoryBarrier();
+    pa = MmGetPhysicalAddress(va);
+    *outVa = va;
+    *outPa = (ULONGLONG)pa.QuadPart;
+    return TRUE;
+}
+
+static BOOLEAN VenusSmmuEnableStage1(ULONG cbIdx, ULONG pgSize, ULONG cbBaseOff)
+{
+    ULONG cbOff = cbBaseOff + cbIdx * pgSize;
+    ULONG gr1Off = pgSize;
+
+    if (cbOff + pgSize > APPS_SMMU_SIZE) {
+        return FALSE;
+    }
+    if (!VenusSmmuAllocTablePage(&g_smmuL1Va, &g_smmuL1Pa) ||
+        !VenusSmmuAllocTablePage(&g_smmuL2Va, &g_smmuL2Pa)) {
+        VLog("[smmu] Stage-1 L1/L2 page alloc failed, staying in bypass\r\n");
+        if (g_smmuL1Va) { MmFreeContiguousMemorySpecifyCache(g_smmuL1Va, PAGE_SIZE, MmWriteCombined); g_smmuL1Va = NULL; }
+        if (g_smmuL2Va) { MmFreeContiguousMemorySpecifyCache(g_smmuL2Va, PAGE_SIZE, MmWriteCombined); g_smmuL2Va = NULL; }
+        return FALSE;
+    }
+
+    RtlZeroMemory(g_smmuL3Va, sizeof(g_smmuL3Va));
+    RtlZeroMemory(g_smmuL3Pa, sizeof(g_smmuL3Pa));
+    RtlZeroMemory(g_smmuIovaBitmap, sizeof(g_smmuIovaBitmap));
+
+    /* L1[0,2,3]: 1 GiB NC identity blocks (keeps PAS FW 0x86E00000 & HFI queues 0x9AE00000 1:1) */
+    /* L1[1]:     1 GiB dynamic 4K scatter-gather IOVA aperture (0x40000000..0x7FFFFFFF) */
+    g_smmuL1Va[0] = 0x00000000ull | VENUS_SMMU_PTE_L1_BLOCK_NC;
+    g_smmuL1Va[1] = g_smmuL2Pa    | 0x3ull;
+    g_smmuL1Va[2] = 0x80000000ull | VENUS_SMMU_PTE_L1_BLOCK_NC;
+    g_smmuL1Va[3] = 0xC0000000ull | VENUS_SMMU_PTE_L1_BLOCK_NC;
+    KeMemoryBarrier();
+
+    g_smmuCbIdx = cbIdx;
+    g_smmuCbOff = cbOff;
+
+    RegWr(g_smmu, cbOff + 0x00u, 0u);
+    RegWr(g_smmu, gr1Off + 0x800u + 4u * cbIdx, 1u); /* CBA2R = AArch64 */
+    RegWr(g_smmu, gr1Off + 4u * cbIdx, 0x0001F300u | (cbIdx & 0xFFu));
+    RegWr(g_smmu, cbOff + 0x10u, VENUS_SMMU_TCR2_36B);
+    RegWr(g_smmu, cbOff + 0x20u, (ULONG)(g_smmuL1Pa & 0xFFFFFFFFull));
+    RegWr(g_smmu, cbOff + 0x24u, (ULONG)(g_smmuL1Pa >> 32));
+    RegWr(g_smmu, cbOff + 0x28u, 0u);
+    RegWr(g_smmu, cbOff + 0x2Cu, 0u);
+    RegWr(g_smmu, cbOff + 0x30u, VENUS_SMMU_TCR_39B_NC);
+    RegWr(g_smmu, cbOff + 0x34u, 0u);
+    RegWr(g_smmu, cbOff + 0x38u, 0x0000FF44u);
+    RegWr(g_smmu, cbOff + 0x3Cu, 0u);
+    RegWr(g_smmu, cbOff + 0x58u, 0xFFFFFFFFu); /* clear FSR */
+    g_smmuStage1 = TRUE;
+    VenusSmmuTlbiCb();
+    RegWr(g_smmu, cbOff + 0x00u, VENUS_SMMU_SCTLR_S1);
+    KeMemoryBarrier();
+    VenusSmmuTlbiGlobal();
+
+    VLog("[smmu] Stage-1 4K active on cb=%u L1=0x%llX L2=0x%llX SCTLR=0x%08X aperture=0x40000000..0x7FFFFFFF\r\n",
+         cbIdx, g_smmuL1Pa, g_smmuL2Pa, RegRd(g_smmu, cbOff + 0x00u));
+    return TRUE;
+}
+
+static VOID VenusSmmuCleanup(VOID)
+{
+    ULONG i;
+    if (g_smmuStage1 && g_smmu) {
+        RegWr(g_smmu, g_smmuCbOff + 0x00u, 0u); /* Back to clean bypass before freeing tables */
+        RegWr(g_smmu, g_smmuCbOff + 0x58u, 0xFFFFFFFFu);
+        KeMemoryBarrier();
+        VenusSmmuTlbiGlobal();
+    }
+    g_smmuStage1 = FALSE;
+    for (i = 0; i < 512u; i++) {
+        if (g_smmuL3Va[i] != NULL) {
+            MmFreeContiguousMemorySpecifyCache(g_smmuL3Va[i], PAGE_SIZE, MmWriteCombined);
+            g_smmuL3Va[i] = NULL;
+            g_smmuL3Pa[i] = 0;
+        }
+    }
+    if (g_smmuL2Va != NULL) {
+        MmFreeContiguousMemorySpecifyCache(g_smmuL2Va, PAGE_SIZE, MmWriteCombined);
+        g_smmuL2Va = NULL;
+        g_smmuL2Pa = 0;
+    }
+    if (g_smmuL1Va != NULL) {
+        MmFreeContiguousMemorySpecifyCache(g_smmuL1Va, PAGE_SIZE, MmWriteCombined);
+        g_smmuL1Va = NULL;
+        g_smmuL1Pa = 0;
+    }
+}
+
+BOOLEAN VenusSmmuIsStage1(VOID)
+{
+    return g_smmuStage1;
+}
+
+BOOLEAN VenusSmmuMapPfns(const PFN_NUMBER *pfns, ULONG numPages, ULONG *outIova)
+{
+    ULONG numChunks, startChunk, run, c, p;
+    ULONG iova, byteSize;
+
+    if (!g_smmuStage1 || pfns == NULL || numPages == 0 || outIova == NULL) {
+        return FALSE;
+    }
+
+    byteSize = numPages << 12;
+    numChunks = (byteSize + VENUS_IOVA_CHUNK_SIZE - 1u) >> VENUS_IOVA_CHUNK_SHIFT;
+    if (numChunks == 0 || numChunks > VENUS_IOVA_NUM_CHUNKS) {
+        return FALSE;
+    }
+
+    ExAcquireFastMutex(&g_smmuLock);
+
+    /* Find first-fit contiguous run of numChunks free 64 KiB slots in 1 GiB IOVA aperture */
+    startChunk = VENUS_IOVA_NUM_CHUNKS;
+    run = 0;
+    for (c = 0; c < VENUS_IOVA_NUM_CHUNKS; c++) {
+        if ((g_smmuIovaBitmap[c >> 5] & (1u << (c & 31u))) == 0u) {
+            if (run == 0) {
+                startChunk = c;
+            }
+            run++;
+            if (run == numChunks) {
+                break;
+            }
+        } else {
+            run = 0;
+        }
+    }
+    if (run < numChunks) {
+        ExReleaseFastMutex(&g_smmuLock);
+        VLog("[smmu] IOVA aperture exhausted (need %u KiB)\r\n", numChunks * 64u);
+        return FALSE;
+    }
+
+    iova = VENUS_IOVA_BASE + (startChunk << VENUS_IOVA_CHUNK_SHIFT);
+
+    for (p = 0; p < numPages; p++) {
+        ULONG off = (iova - VENUS_IOVA_BASE) + (p << 12);
+        ULONG l2Idx = off >> 21;
+        ULONG l3Idx = (off >> 12) & 0x1FFu;
+        ULONGLONG pagePa = ((ULONGLONG)pfns[p]) << 12;
+
+        if (g_smmuL3Va[l2Idx] == NULL) {
+            if (!VenusSmmuAllocTablePage(&g_smmuL3Va[l2Idx], &g_smmuL3Pa[l2Idx])) {
+                ULONG q;
+                for (q = 0; q < p; q++) {
+                    ULONG qOff = (iova - VENUS_IOVA_BASE) + (q << 12);
+                    g_smmuL3Va[qOff >> 21][(qOff >> 12) & 0x1FFu] = 0ull;
+                }
+                KeMemoryBarrier();
+                ExReleaseFastMutex(&g_smmuLock);
+                VLog("[smmu] L3 table page alloc failed at l2=%u\r\n", l2Idx);
+                return FALSE;
+            }
+            g_smmuL2Va[l2Idx] = g_smmuL3Pa[l2Idx] | 0x3ull;
+        }
+        g_smmuL3Va[l2Idx][l3Idx] = pagePa | VENUS_SMMU_PTE_L3_PAGE_NC;
+    }
+
+    for (c = startChunk; c < startChunk + numChunks; c++) {
+        g_smmuIovaBitmap[c >> 5] |= (1u << (c & 31u));
+    }
+
+    KeMemoryBarrier();
+    VenusSmmuTlbiCb();
+    ExReleaseFastMutex(&g_smmuLock);
+
+    *outIova = iova;
+    return TRUE;
+}
+
+BOOLEAN VenusSmmuMapMdl(PMDL mdl, ULONG byteSize, ULONG *outIova)
+{
+    if (mdl == NULL || byteSize == 0) {
+        return FALSE;
+    }
+    return VenusSmmuMapPfns(MmGetMdlPfnArray(mdl), (byteSize + 4095u) >> 12, outIova);
+}
+
+VOID VenusSmmuUnmapIova(ULONG iova, ULONG byteSize)
+{
+    ULONG numPages, numChunks, startChunk, p, c;
+
+    if (!g_smmuStage1 || byteSize == 0 ||
+        iova < VENUS_IOVA_BASE || iova >= VENUS_IOVA_BASE + VENUS_IOVA_SIZE) {
+        return;
+    }
+
+    numPages = (byteSize + 4095u) >> 12;
+    numChunks = (byteSize + VENUS_IOVA_CHUNK_SIZE - 1u) >> VENUS_IOVA_CHUNK_SHIFT;
+    startChunk = (iova - VENUS_IOVA_BASE) >> VENUS_IOVA_CHUNK_SHIFT;
+    if (startChunk + numChunks > VENUS_IOVA_NUM_CHUNKS) {
+        return;
+    }
+
+    ExAcquireFastMutex(&g_smmuLock);
+    for (p = 0; p < numPages; p++) {
+        ULONG off = (iova - VENUS_IOVA_BASE) + (p << 12);
+        ULONG l2Idx = off >> 21;
+        ULONG l3Idx = (off >> 12) & 0x1FFu;
+        if (g_smmuL3Va[l2Idx] != NULL) {
+            g_smmuL3Va[l2Idx][l3Idx] = 0ull;
+        }
+    }
+    KeMemoryBarrier();
+    VenusSmmuTlbiCb();
+    for (c = startChunk; c < startChunk + numChunks; c++) {
+        g_smmuIovaBitmap[c >> 5] &= ~(1u << (c & 31u));
+    }
+    ExReleaseFastMutex(&g_smmuLock);
 }
 
 static VOID VenusSetupSmmu(VOID)
@@ -801,7 +1089,8 @@ static VOID VenusSetupSmmu(VOID)
     }
 
     if (bypassCb != 0xFFFFFFFFu) {
-        VLog("  reusing existing qcom bypass_cb=%u\r\n", bypassCb);
+        VLog("  reusing existing qcom cb=%u\r\n", bypassCb);
+        (VOID)VenusSmmuEnableStage1(bypassCb, pgSize, cbBaseOff);
         g_info.smmu_bank = bypassCb;
         return;
     }
@@ -850,6 +1139,9 @@ static VOID VenusSetupSmmu(VOID)
     KeMemoryBarrier();
     VLog("  final Venus SMR[%u]=0x%08X S2CR=0x%08X\r\n",
          smrIdx, RegRd(g_smmu, SMMU_SMR(smrIdx)), RegRd(g_smmu, SMMU_S2CR(smrIdx)));
+    if (bypassCb != 0xFFFFFFFFu) {
+        (VOID)VenusSmmuEnableStage1(bypassCb, pgSize, cbBaseOff);
+    }
     g_info.smmu_bank = (bypassCb != 0xFFFFFFFFu) ? bypassCb : smrIdx;
 }
 
@@ -1257,6 +1549,8 @@ static VOID DriverUnload(PDRIVER_OBJECT drv)
         g_pasBooted = FALSE;
     }
 
+    VenusSmmuCleanup();
+
     if (g_venus)   { MmUnmapIoSpace((PVOID)g_venus, VENUS_SIZE); g_venus = NULL; }
     if (g_videocc) { MmUnmapIoSpace((PVOID)g_videocc, VIDEOCC_SIZE); g_videocc = NULL; }
     if (g_gcc)     { MmUnmapIoSpace((PVOID)g_gcc, GCC_SIZE); g_gcc = NULL; }
@@ -1295,6 +1589,11 @@ NTSTATUS DriverEntry(PDRIVER_OBJECT drv, PUNICODE_STRING regPath)
     drv->MajorFunction[IRP_MJ_CLOSE]          = DispatchCreateClose;
     drv->MajorFunction[IRP_MJ_DEVICE_CONTROL] = DispatchIoctl;
     drv->DriverUnload                         = DriverUnload;
+
+    if (!g_smmuLockInit) {
+        ExInitializeFastMutex(&g_smmuLock);
+        g_smmuLockInit = TRUE;
+    }
 
     VenusDecInit();
     VenusBringUp();

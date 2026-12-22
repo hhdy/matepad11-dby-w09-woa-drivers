@@ -15,6 +15,8 @@
 #include "gmu_run.h"
 #include "gpu_cp.h"
 
+DBY_GMU_HANDLES g_DbyGmuHandles;
+
 #define GMU_RUN_TAG         'rumG'
 
 // HFI is off until the message sequence is the one the a650 firmware expects.
@@ -408,7 +410,8 @@ BOOLEAN GmuRunOnce(GMU_LOG log, PVOID logContext)
     smmu.TableVirtual = tables.Virtual;
     smmu.TablePhysical = tablePhysical;
     smmu.TableSize = tables.Size;
-    smmu.ContextBank = 0;
+    smmu.ContextBank = 1;
+    smmu.Unpriv = FALSE;
     smmu.Log = log;
     smmu.LogContext = logContext;
 
@@ -578,7 +581,27 @@ BOOLEAN GmuRunOnce(GMU_LOG log, PVOID logContext)
         log(logContext, "mon all phases survived", 1);
         GpuSmmuReportFaults(&smmu);
 #if ELISH_GMU_KEEP_AFTER_HFI
-        log(logContext, "gmu left running, no stop, no teardown", 1);
+        /* 0x0549 (G-C6): Persist GMU/SMMU handles for D3/D0 & recovery; free temp FW image buffer. */
+        g_DbyGmuHandles.Valid     = TRUE;
+        g_DbyGmuHandles.SmmuMmio  = smmu.Mmio;
+        g_DbyGmuHandles.GmuMmio   = gmu.Mmio;
+        g_DbyGmuHandles.GmuRscc   = gmu.Rscc;
+        g_DbyGmuHandles.GmuPdc    = gmu.Pdc;
+        g_DbyGmuHandles.TablesVa  = tables.Virtual;
+        g_DbyGmuHandles.TablesPa  = tablePhysical;
+        g_DbyGmuHandles.IcacheMdl = icache.Mdl;
+        g_DbyGmuHandles.IcacheVa  = icache.Virtual;
+        g_DbyGmuHandles.DummyMdl  = dummy.Mdl;
+        g_DbyGmuHandles.DummyVa   = dummy.Virtual;
+        g_DbyGmuHandles.LogMdl    = gmulog.Mdl;
+        g_DbyGmuHandles.LogVa     = gmulog.Virtual;
+        g_DbyGmuHandles.HfiMdl    = hfi.Mdl;
+        g_DbyGmuHandles.HfiVa     = hfi.Virtual;
+        if (image != NULL) {
+            ExFreePoolWithTag(image, GMU_RUN_TAG);
+            image = NULL;
+        }
+        log(logContext, "gmu left running, handles saved, fw freed", 1);
         return started;
 #endif
     }

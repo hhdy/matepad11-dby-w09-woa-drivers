@@ -709,10 +709,10 @@ static VOID EbBootThread(PVOID Context)
         EbNote("boot: firmware never readable, no bring-up", 0);
         goto out;
     }
-    // The PEP only ever ran GmuRunOnce ~38 s after boot (GMU_RUN_PASS 5).  Earlier has never been
-    // tried, so B1 keeps that: wait until the uptime reaches BringupDelaySec (default 35, max 300).
+    // 0x053E: default BringupDelaySec = 0 so cold-boot GPU bring-up finishes before Explorer/Taskbar
+    // initializes (override via Parameters\BringupDelaySec, max 300).
     {
-        ULONG delay = EbParamRead(L"BringupDelaySec", 35);
+        ULONG delay = EbParamRead(L"BringupDelaySec", 0);
         ULONG64 want;
 
         if (delay > 300u) {
@@ -727,8 +727,8 @@ static VOID EbBootThread(PVOID Context)
         }
         EbNote("boot: uptime ms at GmuRunOnce", (ULONG)(KeQueryInterruptTime() / 10000ull));
     }
-    // Q1b: GmuDdrVote 0 = off, 1 = Kona GPU OPP peak (10690/7216 AB+IB), 2 = max BCM vote (0x3FFF AB+IB).
-    g_HfiDdrLevel = EbParamRead(L"GmuDdrVote", 0);
+    // Q1b/0x0551: GmuDdrVote 0 = off, 1 = Kona GPU OPP 5-level BCM curve (default on), 2 = max BCM vote (0x3FFF).
+    g_HfiDdrLevel = EbParamRead(L"GmuDdrVote", 1);
     if (g_HfiDdrLevel > 2u) {
         g_HfiDdrLevel = 2u;
     }

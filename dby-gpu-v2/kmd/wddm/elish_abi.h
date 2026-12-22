@@ -181,6 +181,7 @@ struct elish_primary_info {
 #define ELISH_ESCAPE_DIRECT_FLIP_MAGIC 0x504C4644u /* "DFLP" */
 #define ELISH_DFLP_FLAG_RELEASE        1u
 #define ELISH_DFLP_FLAG_WAIT_AFTER     2u
+#define ELISH_DFLP_FLAG_ASYNC_FENCE    4u /* 0x0540: legacy async fence flag */
 struct elish_escape_direct_flip {
     unsigned int magic;         /* in: ELISH_ESCAPE_DIRECT_FLIP_MAGIC */
     unsigned int width;         /* in: must be 1600 */
@@ -194,6 +195,45 @@ struct elish_escape_direct_flip {
     unsigned int slot;          /* out: cache slot [0..3] */
     unsigned int cache_hit;     /* out: 1 = already pinned, 0 = freshly pinned */
     unsigned int waited_us;     /* out: us waited for previous flip to latch */
+};
+
+/* 0x0542: Xiaomi 6S Pro aligned direct-scanout pin: DdiEscape ONLY pins cpu_va into a CB7 slot
+ * and binds it to hKMAllocation (D3DKMT_HANDLE). Hardware SRC0_ADDR + CTL_FLUSH is written ONLY
+ * inside VidSch-ordered EgSetVidPnSourceAddressWithMultiPlaneOverlay3 after GPU fence completion. */
+#define ELISH_ESCAPE_DIRECT_PIN_MAGIC  0x4E495044u /* "DPIN" */
+struct elish_escape_direct_pin {
+    unsigned int magic;         /* in: ELISH_ESCAPE_DIRECT_PIN_MAGIC */
+    unsigned int width;         /* in: must be 1600 */
+    unsigned int height;        /* in: must be 2560 */
+    unsigned int pitch;         /* in: must be 6400 */
+    unsigned int km_alloc;      /* in: D3DKMT_HANDLE (hKMAllocation) */
+    unsigned int status;        /* out: 1 = ok, 0 = fallback needed */
+    unsigned long long cpu_va;  /* in: page-aligned user-mode VA of row 0 */
+    unsigned long long size;    /* in: bytes (>= pitch * height) */
+    unsigned int iova;          /* out: CB7 IOVA bound to km_alloc */
+    unsigned int slot;          /* out: cache slot [0..3] */
+    unsigned int cache_hit;     /* out: 1 = already pinned */
+    unsigned int reserved;
+};
+
+#define ELISH_ESCAPE_MPO3_MAGIC        0x334F504Du /* "MPO3" */
+#define ELISH_MPO3_MAX_PLANES          3u
+struct elish_escape_mpo3_plane {
+    unsigned long long cpu_va;  /* in: page-aligned user-mode VA of row 0 */
+    unsigned long long size;    /* in: bytes (>= pitch * height) */
+    unsigned int pitch;         /* in: row pitch in bytes */
+    unsigned int format;        /* in: D3DDDIFORMAT (21/22/32/33) */
+    unsigned int layer_index;   /* in: WDDM MPO LayerIndex (0 = top-most) */
+    unsigned int alpha_blend;   /* in: 1 = premultiplied alpha, 0 = opaque */
+    int src_l, src_t, src_r, src_b;
+    int dst_l, dst_t, dst_r, dst_b;
+};
+struct elish_escape_mpo3 {
+    unsigned int magic;         /* in: ELISH_ESCAPE_MPO3_MAGIC */
+    unsigned int plane_count;   /* in: 1..ELISH_MPO3_MAX_PLANES */
+    unsigned int flags;         /* in: reserved (0) */
+    unsigned int status;        /* out: 1 = hw committed, 0 = fallback needed */
+    struct elish_escape_mpo3_plane planes[ELISH_MPO3_MAX_PLANES];
 };
 
 #endif

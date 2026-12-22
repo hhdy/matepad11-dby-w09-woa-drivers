@@ -29,6 +29,7 @@ HRESULT DXVK_IDXGIVkInteropDevice1_CreateTexture2DFromVkImageEx(
     ID3D11Device1 *device, const D3D11_TEXTURE2D_DESC1 *pDesc, VkImage vkImage,
     BOOL isLinear, BOOL isOpened, ID3D11Texture2D **ppTexture2D);
 HRESULT DXVK_IDXGIVkInteropDevice1_FlushRenderingCommands(ID3D11Device1 *device);
+HRESULT DXVK_IDXGIVkInteropDevice1_SyncSubmissionQueue(ID3D11Device1 *device);
 void    DXVK_TrimMemory(ID3D11Device1 *device);
 
 /* Zero-copy readback from DXVK D3D11Buffer (DYNAMIC/STAGING direct mapPtr, or staging copy fallback) */

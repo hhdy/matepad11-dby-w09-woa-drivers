@@ -13,7 +13,7 @@ static int esc(DBY_MSM_STATE *s, unsigned nr, void *p, unsigned sz) {
 int main(void) {
     DBY_MSM_STATE s; DbyMsmStateInit(&s);
     struct topazgpu_version v;
-    assert(esc(&s, TOPAZGPU_NR_VERSION, &v, sizeof(v)) == 0 && v.major == 2 && v.patch == 2 && !strcmp(v.name, "dbygpu-a650"));
+    assert(esc(&s, TOPAZGPU_NR_VERSION, &v, sizeof(v)) == 0 && v.major == 2 && v.patch == 13 && !strcmp(v.name, "dbygpu-a650"));
     struct drm_msm_param p = { .pipe = MSM_PIPE_3D0, .param = MSM_PARAM_CHIP_ID };
     assert(esc(&s, DRM_COMMAND_BASE+DRM_MSM_GET_PARAM, &p, sizeof(p)) == 0 && p.value == 0x06050002ull);
     p.param = MSM_PARAM_HIGHEST_BANK_BIT;
@@ -92,5 +92,31 @@ int main(void) {
     assert(DbyDcvsSelectPerfIndex(100, 0, 0) == 2u);
     assert(DbyDcvsSelectPerfIndex(10, 0, 300) == 1u);
 
-    printf("ALL PHASE 1 + PHASE 4 HOST UNIT TESTS PASSED!\n"); return 0;
+    /* 0x0549: Per-BO pin/unpin, write-fence tracking, reset, WAIT_SCANOUT_IDLE_V2 & owner release */
+    {
+        struct drm_msm_gem_new bn = { .size = 4096ull, .flags = MSM_BO_WC };
+        struct topazgpu_escape e2;
+        __u32 pinned = 0u, untracked = 0u;
+        memset(&e2, 0, sizeof(e2));
+        e2.magic = TOPAZGPU_ESC_MAGIC;
+        e2.nr = DRM_COMMAND_BASE + DRM_MSM_GEM_NEW;
+        e2.size = sizeof(bn);
+        memcpy(e2.data, &bn, sizeof(bn));
+        assert(DbyMsmHandleEscapeEx(&s, &e2, 999ull, 0xCAFEull) == 0);
+        memcpy(&bn, e2.data, sizeof(bn));
+        assert(DbyMsmBoPin(&s, bn.handle) == 0);
+        assert(DbyMsmBoSetWriteFence(&s, bn.handle, 100u) == 0);
+        assert(DbyMsmBoSetWriteFence(&s, bn.handle, 90u) == 0); /* older ignored */
+        assert(DbyMsmBoReadPresentFence(&s, bn.handle, &pinned, &untracked) == 100u && pinned == 1u);
+        assert(DbyMsmBoUnpin(&s, bn.handle) == 0);
+        assert(DbyMsmBoReadPresentFence(&s, bn.handle, &pinned, &untracked) == 100u && pinned == 0u);
+        struct topazgpu_wait_scanout_idle_v2 w2 = { .handle = bn.handle, .timeout_ms = 16u, .flags = TOPAZGPU_SCANOUT_F_POLL_ONLY };
+        assert(esc(&s, TOPAZGPU_NR_WAIT_SCANOUT_IDLE_V2, &w2, sizeof(w2)) == 0 && w2.result == TOPAZGPU_SCANOUT_RETIRED);
+        DbyMsmResetFences(&s);
+        assert(DbyMsmBoReadPresentFence(&s, bn.handle, &pinned, &untracked) == 0u);
+        DbyMsmReleaseOwner(&s, 0xCAFEull);
+        assert(DbyMsmBoPin(&s, bn.handle) == -2);
+    }
+
+    printf("ALL PHASE 1 + PHASE 4 + 0x0549 HOST UNIT TESTS PASSED!\n"); return 0;
 }

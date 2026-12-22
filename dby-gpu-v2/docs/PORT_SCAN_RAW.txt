@@ -1,0 +1,1262 @@
+=== FILE: hw.c (6291 lines) ===
+  D   12: #define PA_GCC            0x00100000ULL
+  D   13: #define SZ_GCC            0x001F5000UL
+  D   14: #define PA_KGSL           0x03D00000ULL
+  D   15: #define SZ_KGSL           0x00040000UL
+  D   16: #define PA_RSCC           0x03D50000ULL
+  D   17: #define SZ_RSCC           0x00010000UL
+  D   18: #define PA_GMU_CORE       0x03D6A000ULL
+  D   19: #define SZ_GMU_CORE       0x00026000UL
+  D   20: #define PA_GPUCC          0x03D90000ULL
+  D   21: #define SZ_GPUCC          0x0000A000UL
+  D   22: #define PA_CX_MISC        0x03D9E000ULL
+  D   23: #define SZ_CX_MISC        0x00001000UL
+  D   24: #define PA_KGSL_SMMU      0x03DA0000ULL
+  D   25: #define SZ_KGSL_SMMU      0x00040000UL
+  D   26: #define PA_GPU_QTB        0x03DE8000ULL
+  D   27: #define SZ_GPU_QTB        0x00001000UL
+  D   28: #define PA_GMU_PDC        0x0B280000ULL
+  D   29: #define SZ_GMU_PDC        0x00010000UL
+  D   30: #define PA_APPS_RSC_DRV2  0x17A20000ULL
+  D   31: #define SZ_APPS_RSC_DRV2  0x00002000UL
+  D   32: #define PA_CMD_DB         0x81C60000ULL
+  D   33: #define SZ_CMD_DB         0x00020000UL
+  D   34: #define PA_ZAP_REGION     0x9B09A000ULL
+  D   35: #define SZ_ZAP_REGION     0x00002000UL
+  D   36: #define PA_TSENS2         0x0C273000ULL
+  D   37: #define SZ_TSENS2         0x00001000UL
+  D   38: #define PA_GICD           0x17100000ULL /* SM8550 GIC-600 Distributor (read-only telemetry) */
+  D   39: #define SZ_GICD           0x00008000UL  /* Covers GICD_CTLR..GICD_IROUTER[1019] (0x6000..0x7FD8) */
+  D   40: #define A740_GIC_INTID_GPU  0x14Cu      /* GIC_SPI 300 -> INTID 332 */
+  D   41: #define A740_GIC_INTID_MDSS 0x073u      /* GIC_SPI 83  -> INTID 115 */
+  D   45: #define ARM_SMMU_GFX_PRR_CFG_LADDR 0x6008U
+  D   46: #define ARM_SMMU_GFX_PRR_CFG_UADDR 0x600CU
+  D   47: #define ARM_SMMU_CB_ACTLR_PRR      (1u << 5)
+  D   50: #define GCC_GPLL0_MODE             0x00000U
+  D   51: #define GCC_APCS_CLK_BR_ENA_VOTE   0x52000U
+  D   52: #define GCC_APCS_GPLL_ENA_VOTE     0x52018U
+  D   53: #define GCC_GPU_BCR                0x71000U
+  D   54: #define GCC_GPU_CFG_AHB_CBCR       0x71004U
+  D   55: #define GCC_GPU_MEMNOC_GFX_CBCR    0x71010U
+  D   56: #define GCC_GPU_SNOC_DVM_GFX_CBCR  0x71018U
+  D   57: #define GCC_DDRSS_GPU_AXI_CBCR     0x71154U
+  D   59: #define GPUCC_PLL0_BASE            0x0000U
+  D   60: #define GPUCC_PLL1_BASE            0x1000U
+  D   74: #define GPUCC_HLOS1_VOTE_SMMU_CBCR 0x7000U
+  D   75: #define GPUCC_CXO_AON_CBCR         0x9004U
+  D   76: #define GPUCC_DEMET_CBCR           0x900CU
+  D   77: #define GPUCC_GX_BCR               0x9058U
+  D   78: #define GPUCC_GX_GDSCR             0x905CU
+  D   79: #define GPUCC_GX_CFG_GDSCR         0x9060U
+  D   80: #define GPUCC_CX_BCR               0x9104U
+  D   81: #define GPUCC_CX_GDSCR             0x9108U
+  D   82: #define GPUCC_AHB_CBCR             0x911CU
+  D   83: #define GPUCC_CRC_AHB_CBCR         0x9120U
+  D   84: #define GPUCC_CX_GMU_CBCR          0x913CU
+  D   85: #define GPUCC_CXO_CBCR             0x9144U
+  D   86: #define GPUCC_HUB_CX_INT_CBCR      0x9148U
+  D   87: #define GPUCC_CX_FF_CBCR           0x914CU
+  D   88: #define GPUCC_MEMNOC_GFX_CBCR      0x9150U
+  D   89: #define GPUCC_GMU_RCG_CMD          0x9318U
+  D   90: #define GPUCC_HUB_AON_CBCR         0x93E8U
+  D   91: #define GPUCC_HUB_RCG_CMD          0x93ECU
+  D   92: #define GPUCC_FF_RCG_CMD           0x9474U
+  D   93: #define GPUCC_CX_GDSC_HW_CTRL      0x953CU
+  D   95: #define GMU_ITCM_OFF               0x03000U
+  D   96: #define GMU_DTCM_OFF               0x07000U
+  D   97: #define GMU_DTCM_VERSION_OFF       0x0AFE0U
+  D   98: #define GMU_ICACHE_CONFIG          0x13000U
+  D   99: #define GMU_DCACHE_CONFIG          0x13004U
+  D  100: #define GMU_SYS_BUS_CONFIG         0x1303CU
+  D  101: #define GMU_CM3_SYSRESET           0x14000U
+  D  102: #define GMU_CM3_BOOT_CONFIG        0x14004U
+  D  103: #define GMU_CM3_FW_BUSY            0x14068U
+  D  104: #define GMU_CM3_FW_INIT_RESULT     0x14070U
+  D  105: #define GMU_CM3_CFG                0x140B4U
+  D  106: #define GMU_ALWAYS_ON_CNT_L        0x14220U
+  D  107: #define GMU_ALWAYS_ON_CNT_H        0x14224U
+  D  108: #define GMU_GFX_PWR_CLK_STATUS     0x14340U
+  D  109: #define GMU_RPMH_HYST_CTRL         0x143C0U
+  D  110: #define GMU_RPMH_CTRL              0x143C4U
+  D  111: #define GMU_HFI_CTRL_STATUS        0x14600U
+  D  112: #define GMU_HFI_QTBL_INFO          0x14610U
+  D  113: #define GMU_HFI_QTBL_ADDR          0x14614U
+  D  114: #define GMU_HFI_INIT               0x14618U
+  D  115: #define GMU_G2H_INTR_CLEAR         0x14644U
+  D  116: #define GMU_G2H_INTR_INFO          0x14648U
+  D  117: #define GMU_G2H_INTR_MASK          0x1464CU
+  D  118: #define GMU_H2G_SET                0x14650U
+  D  119: #define GMU_GENERAL_8              0x14734U
+  D  120: #define GMU_GENERAL_9              0x14738U
+  D  121: #define GMU_GENERAL_10             0x1473CU
+  D  122: #define GMU_AO_HOST_INTR_CLR       0x24C10U
+  D  123: #define GMU_AO_HOST_INTR_STATUS    0x24C14U
+  D  124: #define GMU_AO_HOST_INTR_MASK      0x24C18U
+  D  125: #define GMU_AO_AHB_FENCE_RANGE_0   0x24C44U
+  D  126: #define GMU_AO_AHB_FENCE_STATUS    0x24C4CU
+  D  128: #define CX_MISC_TCM_RET_CNTL       0x00E4U
+  D  129: #define RSCC_RSC_STATUS0_DRV0      0x0010U
+  D  130: #define RSCC_SEQ_BUSY_DRV0         0x0404U
+  D  131: #define RSCC_SEQ_MEM_0_DRV0        0x0550U
+  D  132: #define PDC_GPU_ENABLE_PDC         0x4500U
+  D  133: #define PDC_GPU_SEQ_START_ADDR     0x4520U
+  D  135: #define CB0_OFF                    0x20000U
+  D  136: #define CB2_OFF                    0x22000U
+  D  137: #define K_ATTR_PTE_NG              0x0000000000000800ULL /* ARM_LPAE_PTE_nG (ASID-tagged TTBR0 user PTEs) */
+  D  138: #define K_ATTR_SQE_RX              0x0000000000000EC3ULL /* RO+X NC OSH nG=1 */
+  D  139: #define K_ATTR_GPU_RW              0x0060000000000E43ULL /* RW+NX NC OSH nG=1 */
+  D  140: #define K_ATTR_GPU_RO              0x0060000000000EC3ULL /* RO+NX NC OSH nG=1 */
+  D  141: #define K_ATTR_GPU_RW_WB           0x0060000000000F47ULL /* RW+NX WBWA ISH nG=1 (MAIR1=0xFF) */
+  D  142: #define K_ATTR_GPU_RO_WB           0x0060000000000FC7ULL /* RO+NX WBWA ISH nG=1 (MAIR1=0xFF) */
+  D  279: #define PREEMPT_SMMU_PAGES A740_NR_RINGS
+  D  321: #define A740_EXT_ASID_BASE  256u
+  D 3359: #define A740_RBBM_INT_FENCE_BITS  (1u << 20) /* CP_CACHE_FLUSH_TS (fired by EVENT_WRITE_TS 0x88000031) */
+  D 3362: #define A740_RBBM_INT_BASE_MASK   (A740_RBBM_INT_CP_SW | A740_RBBM_INT_ERROR_BITS)
+  D 3363: #define A740_RBBM_INT_ACTIVE_MASK (A740_RBBM_INT_FENCE_BITS | A740_RBBM_INT_BASE_MASK)
+  F  377: static VOID SleepMs(ULONG ms)
+  F  385: static VOID StallUs(ULONG us)
+  F  403: static VOID UnmapIo(volatile UCHAR **p, SIZE_T sz)
+  F  460: static VOID FreeContig36Cached(PVOID va, SIZE_T bytes)
+  F  468: static ULONG Pm4Parity(ULONG v)
+  F  474: static ULONG Pm4Type4(ULONG reg, ULONG cnt)
+  F  480: static ULONG Pm4Type7(ULONG op, ULONG cnt)
+  F  487: static BOOLEAN ScmCall64(ULONGLONG fid, ULONGLONG arginfo,
+  F  519: static BOOLEAN ReadFwPair(PCWSTR p1, PCWSTR p2, PUCHAR buf, ULONG cap, PULONG outLen)
+  F  571: static BOOLEAN CmdDbLookupArc(PCSTR name, CMD_DB_ARC *out)
+  F  625: static BOOLEAN CmdDbLookupBcm(PCSTR name, CMD_DB_BCM *out)
+  F  667: static ULONG FindArcIdx(const CMD_DB_ARC *arc, USHORT minVlvl)
+  F  679: static BOOLEAN WaitTcs(ULONG off, ULONG mask, ULONG want, ULONG maxMs)
+  F  692: static BOOLEAN RpmhWriteTcs0(ULONG addr, ULONG data)
+  F  740: static BOOLEAN PollReg(volatile UCHAR * base, ULONG off, ULONG mask, ULONG exp, ULONG timeoutUs)
+  F  751: static BOOLEAN PollBit0Clear(volatile UCHAR * base, ULONG off, ULONG maxUs)
+  F  761: static BOOLEAN EnableBranch(volatile UCHAR * base, ULONG off, BOOLEAN allowHwcg, BOOLEAN delayOnly)
+  F  779: static BOOLEAN ProgramRcg(volatile UCHAR * base, ULONG cmdOff, ULONG cfgVal)
+  F  802: static BOOLEAN ConfigLucidPll(ULONG pllOff, ULONG lVal, ULONG alphaVal, BOOLEAN lockRun)
+  F  846: static BOOLEAN CxAxiGateOpen(VOID)
+  F  867: static BOOLEAN GxAxiGateOpen(VOID)
+  F  878: static VOID AsVaInitLocked(A740_AS *As, ULONGLONG VaEnd)
+  F  894: static VOID AsVaDestroyLocked(A740_AS *As)
+  F  903: static ULONGLONG AsVaAllocLocked(A740_AS *As, SIZE_T Bytes)
+  F  946: static BOOLEAN AsVaReserveLocked(A740_AS *As, ULONGLONG Va, SIZE_T Bytes)
+  F  974: static VOID AsVaFreeLocked(A740_AS *As, ULONGLONG Va, SIZE_T Bytes)
+  F 1013: static VOID Cb0TlbInvalidateAsid(USHORT Asid)
+  F 1030: static BOOLEAN AsUnmapRangeLocked(A740_AS *As, ULONGLONG Va, SIZE_T Pages, BOOLEAN FlushTlb);
+  F 1032: static BOOLEAN AsMapRangeLockedEx(A740_AS *As, ULONGLONG Va, const PFN_NUMBER *Pfns, ULONGLONG ContigPa,
+  F 1096: static BOOLEAN AsMapRangeLocked(A740_AS *As, ULONGLONG Va, const PFN_NUMBER *Pfns, ULONGLONG ContigPa,
+  F 1103: static BOOLEAN AsMapRepeatPageLockedEx(A740_AS *As, ULONGLONG Va, ULONGLONG SinglePa,
+  F 1168: static BOOLEAN AsUnmapRangeLocked(A740_AS *As, ULONGLONG Va, SIZE_T Pages, BOOLEAN FlushTlb)
+  F 1197: static VOID AsFreeTables(A740_AS *As)
+  F 1250: VOID HwAsidFree(USHORT Asid)
+  F 1268: ULONG HwNextCtxSeqno(VOID)
+  F 1316: VOID HwAsAddRef(A740_AS *As)
+  F 1323: VOID HwAsRelease(A740_AS *As)
+  F 1386: ULONGLONG HwAsTtbr0Pa(const A740_AS *As)   { return (As != NULL) ? As->L1Pa : 0ULL; }
+  F 1389: ULONG     HwAsLastFence(const A740_AS *As) { return (As != NULL) ? As->LastSubmitFence : 0u; }
+  F 1390: ULONG     HwAsLastRingFence(const A740_AS *As, ULONG Ring) { return (As != NULL && Ring < A740_NR_RINGS) ? As->LastRingFence[Ring] : 0u; }
+  F 1391: ULONG     HwAsidLastFence(USHORT Asid)     { return (Asid < A740_ASID_TABLE_SIZE) ? (ULONG)InterlockedCompareExchange(&g_AsidLastFence[Asid], 0, 0) : 0u; }
+  F 1394: static BOOLEAN KernTtbr1MapLocked(ULONGLONG Off, ULONGLONG ContigPa, SIZE_T Pages, ULONGLONG Attr)
+  F 1431: static BOOLEAN KernTtbr1MapMdlLocked(ULONGLONG Off, PMDL Mdl, SIZE_T Pages, ULONGLONG Attr)
+  F 1470: static VOID KernTtbr1FreeLocked(VOID)
+  F 1500: static BOOLEAN HfiSendWait(volatile ULONG * hfiVa, ULONG seq, ULONG msgId,
+  F 1549: static BOOLEAN BootPowerAndGmuLocked(PUCHAR fwBuf)
+  F 1972: static uint32_t LlccRd0(void *ctx, uint32_t off)   { (void)ctx; return R32(g_Llcc0, off); }
+  F 1973: static uint32_t LlccRdBc(void *ctx, uint32_t off)  { (void)ctx; return R32(g_LlccBcast, off); }
+  F 1974: static void     LlccWrBc(void *ctx, uint32_t off, uint32_t v) { (void)ctx; W32(g_LlccBcast, off, v); }
+  F 1975: static uint32_t LlccRdAnd(void *ctx, uint32_t off) { (void)ctx; return R32(g_LlccBcastAnd, off); }
+  F 1976: static void     LlccStall(void *ctx, uint32_t us)  { (void)ctx; StallUs(us); }
+  F 1978: static VOID HwLlcActivateLocked(VOID)
+  F 2023: static BOOLEAN ProgramA740AndStartCpLocked(PUCHAR fwBuf)
+  F 2608: static VOID HaltCpLocked(VOID)
+  F 2630: static BOOLEAN DisableCb0Locked(VOID)
+  F 2680: static BOOLEAN HwStopSyncNoopCb(PVOID Context)
+  F 2686: static VOID HwStopLockedEx(BOOLEAN PreserveUserAs)
+  F 2810: static VOID HwStopLocked(VOID)
+  F 2815: static VOID HwDcvsResetStateLocked(VOID);
+  F 2817: static BOOLEAN QtbEcatsVerifyLocked(ULONGLONG TestVa, ULONGLONG ExpPa, PULONGLONG OutPa)
+  F 2866: static BOOLEAN ProgramCb0Locked(BOOLEAN SplitMode)
+  F 2914: static VOID HwReadGicSpiState(ULONG IntId, PULONG En, PULONG Pend, PULONG Act);
+  F 2915: static VOID HwReadGicSpiDetail(ULONG IntId, PULONG Ctlr, PULONG Grp, PULONG Prio, PULONG Cfg, PULONGLONG Router);
+  F 2917: static BOOLEAN HwStartLocked(VOID)
+  F 3117: VOID HwBindInterruptLock(PDXGKRNL_INTERFACE Dxgk)
+  F 3127: static BOOLEAN HwKeepaliveSyncCb(PVOID Context)
+  F 3147: static VOID HwKeepaliveRefUpdate(BOOLEAN On)
+  F 3164: static VOID HwDcvsThreadStart(VOID);
+  F 3165: static VOID HwDcvsThreadStop(VOID);
+  F 3196: VOID HwInit(VOID)
+  F 3241: static VOID HwReadGicSpiState(ULONG IntId, PULONG En, PULONG Pend, PULONG Act)
+  F 3255: static VOID HwReadGicSpiDetail(ULONG IntId, PULONG Ctlr, PULONG Grp, PULONG Prio, PULONG Cfg, PULONGLONG Router)
+  F 3274: static VOID HwGicWaitRwpDirql(VOID)
+  F 3288: static VOID HwHealGicSpiDirql(ULONG IntId)
+  F 3365: static VOID HwPreemptTriggerDirql(VOID);
+  F 3366: static BOOLEAN HwAnyOtherRingPendingDirql(VOID);
+  F 3367: static VOID HwFencedWriteDirql(ULONG RegDw, ULONG Val, ULONG Mask);
+  F 3370: static VOID HwArmFenceIrqDirql(VOID)
+  F 3389: static BOOLEAN HwArmFenceIrqSyncCb(PVOID Context)
+  F 3408: VOID HwArmFenceIrq(VOID)
+  F 3426: static VOID HwFencedWriteDirql(ULONG RegDw, ULONG Val, ULONG Mask)
+  F 3439: static VOID HwPreemptKeepaliveDirql(BOOLEAN On)
+  F 3456: static ULONG HwPickNextRingDirql(VOID)
+  F 3475: static VOID HwPreemptIrqDirql(VOID);
+  F 3480: static BOOLEAN HwPreemptTryClearStuckStopDirql(ULONG Cntl, ULONG RecErr)
+  F 3509: static VOID HwPreemptReconcileDirql(VOID)
+  F 3590: static BOOLEAN HwKickYieldSyncCb(PVOID Context)
+  F 3632: static VOID HwKickStuckIdlePreempt(VOID)
+  F 3711: static VOID HwPreemptTriggerDirql(VOID)
+  F 3838: static VOID HwPreemptIrqDirql(VOID)
+  F 3903: static BOOLEAN HwAnyOtherRingPendingDirql(VOID)
+  F 3931: BOOLEAN HwIsr(PBOOLEAN QueueDpc)
+  F 4027: static ULONG HwCompletedFenceWithMemptrs(volatile ULONG *memptrs, ULONG activeRings)
+  F 4050: static BOOLEAN HwIsFenceDone(ULONG Fence)
+  F 4079: static VOID HwWakeFenceWaiters(BOOLEAN WakeAll)
+  F 4124: VOID HwDpc(VOID)
+  F 4133: ULONG HwIrqCount(VOID)
+  F 4139: ULONGLONG HwReadGpuBusyCycles(VOID)
+  F 4187: static VOID HwAddPidBusyLocked(ULONG Pid, LONG AddUs, LONGLONG NowQpc)
+  F 4198: static VOID HwAccountBusyCyclesLocked(LONGLONG NowQpc, LONGLONG Freq)
+  F 4292: VOID HwAccountBusyCycles(VOID)
+  F 4303: static VOID HwRecordFenceSubmit(ULONG Fence, ULONG Pid, ULONG TotalDwords)
+  F 4325: ULONG HwLastSubmittedFenceForPid(ULONG Pid)
+  F 4341: ULONG HwTakePidBusyUs(ULONG Pid, BOOLEAN SweepOrphans, ULONG MaxUs)
+  F 4395: VOID HwRefundPidBusyUs(ULONG Pid, ULONG UnspentUs)
+  F 4407: VOID HwDebitPidBusyUs(ULONG Pid, ULONG OvershootUs)
+  F 4425: BOOLEAN HwStart(VOID)
+  F 4438: VOID HwHaltForCleanup(VOID)
+  F 4450: VOID HwStop(VOID)
+  F 4458: BOOLEAN   HwReady(VOID)           { return g_HwReady; }
+  F 4459: BOOLEAN   HwWedged(VOID)          { return g_HwWedged; }
+  F 4460: ULONG     HwFaultCount(VOID)      { return g_FaultCount; }
+  F 4461: ULONG     HwSuspendCount(VOID)    { return (ULONG)InterlockedCompareExchange(&g_SuspendCount, 0, 0); }
+  F 4462: BOOLEAN   HwSplitPagetables(VOID) { return g_SplitPagetables; }
+  F 4463: ULONGLONG HwKernVaBase(VOID)      { return g_KernVaBase; }
+  F 4464: ULONGLONG HwUserVaEnd(VOID)       { return g_SplitPagetables ? A740_VA_USER_END_SPLIT : A740_VA_USER_END_LEGACY; }
+  F 4466: VOID HwGetLastFaultInfo(A740_FAULT_INFO *Out)
+  F 4476: static VOID HwWriteCrashFile(PCSTR Text, ULONG Len)
+  F 4496: static VOID HwDumpFaultStateLocked(PCSTR Reason, ULONG ErrStatus)
+  F 4702: static BOOLEAN HwKeepaliveVote(BOOLEAN On)
+  F 4722: BOOLEAN HwRecover(VOID)
+  F 4744: ULONGLONG HwTimestamp(VOID)
+  F 4772: ULONG HwCompletedFence(VOID)
+  F 4787: ULONG HwLastSubmittedFence(VOID)
+  F 4794: ULONG HwQueueTag(ULONG Prio)
+  F 4801: ULONG HwRingLastSubmittedFence(ULONG Ring)
+  F 4807: BOOLEAN HwIsFenceDonePublic(ULONG Fence)
+  F 4812: BOOLEAN HwWaitFenceEx(ULONG Fence, ULONG TimeoutMs, BOOLEAN WedgeOnTimeout)
+  F 4991: BOOLEAN HwWaitFence(ULONG Fence, ULONG TimeoutMs)
+  F 5031: static VOID HwDcvsResetStateLocked(VOID)
+  F 5047: static BOOLEAN HwDcvsSendVoteLocked(ULONG GpuLvl, ULONG BwLvl, ULONGLONG FreqHz, PCSTR Label)
+  F 5059: static ULONG HwFreqToOppIdx(ULONGLONG DesiredHz, ULONG MaxAllowedOpp)
+  F 5075: static BOOLEAN HwUpdateGpuThermalLocked(PLONG OutPeakMc)
+  F 5117: static VOID HwDcvsOnSubmitFast(VOID)
+  F 5140: static VOID HwDcvsApplyWakeBoostLocked(VOID)
+  F 5172: static BOOLEAN HwDcvsTickLocked(VOID)
+  F 5309: static VOID HwDcvsThread(PVOID Ctx)
+  F 5346: static VOID HwDcvsThreadStart(VOID)
+  F 5360: static VOID HwDcvsThreadStop(VOID)
+  F 5372: static BOOLEAN HwRestoreBaseIrqMaskSyncCb(PVOID Context)
+  F 5387: NTSTATUS HwSetPowerFState(UINT FState)
+  F 5467: UINT HwCurrentFState(VOID)
+  F 5472: ULONGLONG HwCurrentFreqHz(VOID)
+  F 5478: BOOLEAN HwIfpcEnabled(VOID)
+  F 5507: static BOOLEAN HwSubmitFlushSyncCb(PVOID Context)
+  F 5608: static BOOLEAN HwPreemptTriggerSyncCb(PVOID Context)
+  F 5615: VOID HwTriggerPreempt(ULONG TargetRing)
+  F 5630: NTSTATUS HwSubmitPrioEx(ULONG Prio, A740_AS *As, const ULONGLONG *IbIova, const ULONG *IbDwords,
+  F 5921: NTSTATUS HwSubmitPrio(ULONG Prio, const ULONGLONG *IbIova, const ULONG *IbDwords, ULONG Count, PULONG Fence)
+  F 5931: NTSTATUS HwSubmit(const ULONGLONG *IbIova, const ULONG *IbDwords, ULONG Count, PULONG Fence)
+  F 5937: ULONGLONG HwAsVaAlloc(A740_AS *As, SIZE_T Size)
+  F 5948: BOOLEAN HwAsVaReserve(A740_AS *As, ULONGLONG Va, SIZE_T Size)
+  F 5959: VOID HwAsVaFree(A740_AS *As, ULONGLONG Va, SIZE_T Size)
+  F 5968: NTSTATUS HwAsMapMdl(A740_AS *As, ULONGLONG Va, PMDL Mdl, SIZE_T Size, BOOLEAN ReadOnly, BOOLEAN Coherent)
+  F 5985: BOOLEAN HwPrrSupported(VOID)
+  F 5990: BOOLEAN HwPrrHwActive(VOID)
+  F 5995: NTSTATUS HwAsMapMdlSubrangeNoFlush(A740_AS *As, ULONGLONG Va, PMDL Mdl, SIZE_T SrcOffsetBytes,
+  F 6029: NTSTATUS HwAsMapMdlSubrange(A740_AS *As, ULONGLONG Va, PMDL Mdl, SIZE_T SrcOffsetBytes,
+  F 6040: NTSTATUS HwAsMapNullNoFlush(A740_AS *As, ULONGLONG Va, SIZE_T Size, PBOOLEAN OutNeedFlush)
+  F 6063: NTSTATUS HwAsMapNull(A740_AS *As, ULONGLONG Va, SIZE_T Size)
+  F 6073: BOOLEAN HwAsUnmapNoFlush(A740_AS *As, ULONGLONG Va, SIZE_T Size)
+  F 6084: VOID HwAsFlushTlb(A740_AS *As)
+  F 6091: VOID HwAsUnmap(A740_AS *As, ULONGLONG Va, SIZE_T Size)
+  F 6100: ULONGLONG VaAlloc(SIZE_T Size)                  { return HwAsVaAlloc(g_DefaultAs, Size); }
+  F 6101: BOOLEAN   VaReserve(ULONGLONG Va, SIZE_T Size)  { return HwAsVaReserve(g_DefaultAs, Va, Size); }
+  F 6102: VOID      VaFree(ULONGLONG Va, SIZE_T Size)     { HwAsVaFree(g_DefaultAs, Va, Size); }
+  F 6103: NTSTATUS  MmuMap(ULONGLONG Va, PMDL Mdl, SIZE_T Size, BOOLEAN ReadOnly)
+  F 6107: VOID MmuUnmap(ULONGLONG Va, SIZE_T Size)        { HwAsUnmap(g_DefaultAs, Va, Size); }
+  F 6166: VOID TgFreePhysicalMdl(PMDL Mdl, PVOID KernelVa)
+  F 6174: VOID TgContigPoolCleanup(VOID)
+  F 6211: VOID TgFreeContiguousMdl(PMDL Mdl, PVOID KernelVa, SIZE_T Size)
+  F 6235: VOID TgFreePages(PMDL Mdl, PVOID KernelVa, SIZE_T Size, ULONGLONG Iova)
+  F 6262: VOID TgFreeContiguousPages(PMDL Mdl, PVOID KernelVa, SIZE_T Size, ULONGLONG Iova)
+  F 6272: ULONG HwReadTsens(VOID)
+=== FILE: disp.c (9276 lines) ===
+  D   18: #define SHENG_FB_PA_DEFAULT   0xB8000000ULL
+  D   23: #define SHENG_PA_DISP_CC      0x0AF00000ULL
+  D   24: #define SHENG_SZ_DISP_CC      0x10000u
+  D   25: #define SHENG_CC_CORE_BCR     0x8000u
+  D   26: #define SHENG_CC_MDP_CBCR     0x800Cu
+  D   27: #define SHENG_CC_ESC0_CBCR    0x8038u
+  D   28: #define SHENG_CC_AHB_CBCR     0x80A4u
+  D   29: #define SHENG_CC_CORE_GDSCR   0x9000u
+  D   30: #define SHENG_CC_CFG_GDSCR    0x9004u
+  D   32: #define SHENG_DBV_MIN         0x0008u
+  D   33: #define SHENG_DBV_MAX         0x07FFu
+  D  158: #define MDSS_IOVA_BASE          0x40000000u
+  D  160: #define MDSS_L2_TOTAL_ENTRIES   512u                    /* 512 x 2 MiB L2 entries = 1 GiB aperture 0x40000000..0x7FFFFFFF */
+  D  164: #define MDSS_PTE_L1_BLOCK_NC    0x0060000000000641ULL   /* 1 GiB Block: UXN|PXN AF=1 SH=OSH AP=RW MAIR0[0]=0x44(NC) */
+  D  165: #define MDSS_PTE_L3_PAGE_NC     0x0060000000000643ULL   /* 4 KiB Page:  UXN|PXN AF=1 SH=OSH AP=RW MAIR0[0]=0x44(NC) */
+  D  166: #define MDSS_PTE_L3_PAGE_WB     0x0060000000000747ULL   /* 4 KiB Page:  UXN|PXN AF=1 SH=ISH AP=RW MAIR0[1]=0xFF(WB) */
+  D  167: #define MDSS_SMMU_TCR_39B_NC    0x80802019u             /* EPD1=1, TG0=4K, SH0=OSH, ORGN0=NC, IRGN0=NC, T0SZ=25 (39b VA) */
+  D  168: #define MDSS_SMMU_TCR2_36B      0x00038011u             /* SEP=UPSTREAM, AS=16b, PASIZE=36b (64 GiB PA) */
+  D  169: #define MDSS_SMMU_SCTLR_S1      0x00001167u             /* ASIDPNE|HUPCF|CFIE|CFRE|AFE|TRE|M=1 (CFCFG=0 no stall) */
+  D  184: #define PA_APPS_SMMU            0x15000000ULL
+  D  185: #define SZ_APPS_SMMU            0x00100000u
+  D  250: #define DPU_TOP0_INTF12_UDR_MASK    0x14000000u /* INTF1 bit 26 | INTF2 bit 28 */
+  D  264: #define PA_DSI0_BASE                0x0AE94000ULL
+  D  265: #define PA_DSI1_BASE                0x0AE96000ULL
+  D  266: #define SZ_DSI_CTRL                 0x400u
+  D  268: #define DSI6G_CTRL                  0x0004u
+  D  269: #define DSI6G_STATUS                0x0008u
+  D  270: #define DSI6G_FIFO_STATUS           0x000Cu
+  D  271: #define DSI6G_VID_TOTAL             0x002Cu
+  D  272: #define DSI6G_CMD_DMA_CTRL          0x003Cu
+  D  273: #define DSI6G_DMA_CMD_LENGTH        0x004Cu
+  D  274: #define DSI6G_TRIG_CTRL             0x0084u
+  D  275: #define DSI6G_CMD_DMA_SW_TRIGGER    0x0090u
+  D  276: #define DSI6G_DMA_SCHEDULE_CTRL     0x0100u
+  D  277: #define DSI6G_DMA_SCHEDULE_CTRL2    0x0104u
+  D  278: #define DSI6G_INT_CTRL              0x0110u
+  D  279: #define DSI6G_TPG_CTRL              0x015Cu
+  D  280: #define DSI6G_TPG_CMD_DMA_INIT_VAL  0x017Cu
+  D  281: #define DSI6G_TPG_DMA_FIFO_STATUS   0x01DCu
+  D  282: #define DSI6G_TIMING_FLUSH          0x01E4u
+  D  283: #define DSI6G_TIMING_DB_MODE        0x01E8u
+  D  284: #define DSI6G_TPG_DMA_FIFO_RESET    0x01ECu
+  D 2502: #define WINSHENG_PANEL_STATE_MAGIC  0x50u
+  D 2503: #define WINSHENG_PANEL_STATE_PACK(_panelOn, _dpOn) \
+  F   50: ULONG DispGetPanelStretchFill(VOID)
+  F   55: static VOID DispLoadPanelStretchReg(VOID)
+  F   79: static VOID DispSavePanelStretchReg(ULONG StretchFill)
+  F  210: static BOOLEAN DispIsSampledBlack(A740_ALLOCATION *Al)
+  F  289: static BOOLEAN DispHwSetRefreshHz(UINT Hz);
+  F  290: static VOID DispDpScanoutWork(VOID);
+  F  291: static VOID DispDpPipelineDisable(VOID);
+  F  292: static BOOLEAN DispDpEnsureStaging(UINT W, UINT H);
+  F  293: static BOOLEAN DispDpEnsureCloneBack(UINT W, UINT H);
+  F  294: static VOID DispDpFreeCloneBack(VOID);
+  F  295: static VOID DispDpResetCloneSwapState(VOID);
+  F  296: static ULONG DispDpWaitCloneFlipLatch(VOID);
+  F  297: static VOID DispDpFreeStaging(VOID);
+  F  298: static BOOLEAN DispDpPipelineEnable(const A740_DP_TIMING *Timing);
+  F  299: static VOID DispDpMakeMdpIo(A740_DP_HW_IO *io);
+  F  369: static BOOLEAN                  DispIsTarget0CloneMode(VOID);
+  F  370: static BOOLEAN                  DispIsTarget0ScaledMode(VOID);
+  F  371: static BOOLEAN                  DispTryQseed4ScaledScanout(A740_ALLOCATION *Al, ULONG SrcPitch, ULONG SrcW, ULONG SrcH,
+  F  374: static BOOLEAN                  DispTryImmediateMpoCommit(LONG SnapSeq);
+  F  375: static BOOLEAN                  DispCommitMpoSnapshotPassive(ULONG *OutWaitFence);
+  F  453: static VOID DispExitLowPower(VOID);
+  F  454: static VOID DispEnterLowPower(VOID);
+  F  491: static BOOLEAN IsG116GateOpen(volatile UCHAR *Cc, BOOLEAN RequireEsc0)
+  F  518: static BOOLEAN IsG116GateOpenQuiet(volatile UCHAR *Cc)
+  F  533: static uint32_t DispMpoMmioRd32(void *ctx, uint32_t mdp_off)
+  F  539: static void DispMpoMmioWr32(void *ctx, uint32_t mdp_off, uint32_t val)
+  F  547: static VOID DispMpoMakeHwIo(A740_MPO_HW_IO *io)
+  F  556: static VOID DispMpoResetPlanLocked(VOID)
+  F  562: static VOID DispMpoApplyResetLocked(VOID)
+  F  573: static VOID DispInvalidateQseed(VOID)
+  F  587: static VOID DispLockDpFlipPassive(VOID)
+  F  593: static VOID DispNoteTarget(A740_ALLOCATION *Al)
+  F  600: static VOID DispNoteConsumer(A740_BO *Bo)
+  F  605: static VOID DispArmPrimary(A740_BO *Bo, ULONG Before, ULONG Written)
+  F  613: static BOOLEAN DispMpoNeedsSinglePlaneReconfig(VOID)
+  F  644: static VOID DispMpoRestoreSinglePlaneLocked(ULONG FbPa, ULONG Pitch, ULONG Format)
+  F  682: static ULONG DispReadTop0UdrStatus(VOID)
+  F  690: BOOLEAN DispMdssSmmuStage1Active(VOID);
+  F  691: static ULONG DispMdssMapMdl(PMDL Mdl, SIZE_T Size, BOOLEAN Coherent);
+  F  692: VOID DispMdssUnmapIova(ULONG Iova);
+  F  694: static VOID DispCpuStageFree(VOID)
+  F  708: static BOOLEAN DispCpuStageEnsure(SIZE_T Bytes)
+  F  741: static VOID DispWaitPendingVigFlushPassive(VOID)
+  F  757: static VOID DispFlipToCpuStageLocked(ULONG StageIova, ULONG Pitch, ULONG *OutFrame, ULONG *OutFlush)
+  F  782: static VOID DispRevertToSplashFbEx(BOOLEAN WaitLatch, A740_ALLOCATION *ExpectedAlloc)
+  F  827: static VOID DispRevertToSplashFb(VOID)
+  F  832: static VOID DispMdssFreePageTables(VOID)
+  F  859: static VOID DispMdssCbTlbiAllLocked(VOID)
+  F  869: BOOLEAN DispMdssSmmuStage1Active(VOID)
+  F  874: static ULONG DispMdssMapMdl(PMDL Mdl, SIZE_T Size, BOOLEAN Coherent)
+  F  983: VOID DispMdssUnmapIova(ULONG Iova)
+  F 1034: static ULONG DispMdssEnsureBoIova(A740_BO *Bo)
+  F 1053: static ULONG DispWaitVBlankWindow(VOID)
+  F 1086: static VOID DispWaitActiveMidFrame(VOID)
+  F 1100: static VOID DispWaitNextFrameActive(ULONG PrevFrame)
+  F 1115: static VOID DispQuiescePipesForSmmuSwap(A740_SMMU_QUIESCE_STATE *Qs)
+  F 1140: static VOID DispResumePipesAfterSmmuSwap(const A740_SMMU_QUIESCE_STATE *Qs, BOOLEAN WaitLatched)
+  F 1155: static VOID DispRestoreMdssSmmu(VOID)
+  F 1200: static BOOLEAN DispSetupMdssSmmuBypass(VOID)
+  F 1434: static BOOLEAN ShengI2cWriteReg(volatile UCHAR *Se, UCHAR Addr, UCHAR Reg, UCHAR Val, ULONG *OutStat)
+  F 1479: static BOOLEAN DispHwSetDbv(USHORT Dbv)
+  F 1552: static VOID DispApplyDbv(USHORT Dbv)
+  F 1563: static VOID DispRestoreDbv(BOOLEAN WasBlank)
+  F 1578: static BOOLEAN ShengI2cReadReg(volatile UCHAR *Se, UCHAR Addr, UCHAR Reg, UCHAR *OutVal)
+  F 1643: static BOOLEAN DispI2cHub2Xfer(BOOLEAN IsWrite, UCHAR Addr, UCHAR Reg, UCHAR *Val)
+  F 1689: BOOLEAN DispI2cHub2ReadReg(UCHAR Addr, UCHAR Reg, UCHAR *OutVal)
+  F 1694: BOOLEAN DispI2cHub2WriteReg(UCHAR Addr, UCHAR Reg, UCHAR Val)
+  F 1700: static VOID DispBrightThread(PVOID Ctx)
+  F 1725: static VOID DispKickScanout(VOID)
+  F 1763: static VOID DispBlitCloneSlice(CLONE_SLICE_JOB *Job, ULONG *RowBuf);
+  F 1766: static VOID DispCloneWorkerThread(PVOID Ctx)
+  F 1787: static VOID DispScanThread(PVOID Ctx)
+  F 1822: static VOID ScanDpc(PKDPC Dpc, PVOID Ctx, PVOID Arg1, PVOID Arg2)
+  F 1834: static VOID DispRecordCommittedFlip(PHYSICAL_ADDRESS PrimaryAddr, ULONGLONG PresentId,
+  F 1884: static VOID DispMpoRecordLayerCommit(ULONG LayerIdx, ULONGLONG PresentId,
+  F 1960: static VOID DispMpoSyncTouchedLayers(BOOLEAN HwChanged, ULONG FrameBefore,
+  F 1976: VOID DispLogMpoState(VOID)
+  F 2001: static BOOLEAN VsyncNotifyRoutine(PVOID Ctx)
+  F 2132: static VOID DispDpRecordCommittedFlip(PHYSICAL_ADDRESS PrimaryAddr, ULONGLONG PresentId,
+  F 2222: static BOOLEAN DpVsyncNotifyRoutine(PVOID Ctx)
+  F 2365: static VOID DpVsyncTimerCb(PEX_TIMER Timer, PVOID Ctx)
+  F 2441: static VOID MpoScanWaitTimerCb(PEX_TIMER Timer, PVOID Ctx)
+  F 2451: static VOID MpoFlushTimerCb(PEX_TIMER Timer, PVOID Ctx)
+  F 2461: static VOID VsyncTimerCb(PEX_TIMER Timer, PVOID Ctx)
+  F 2510: static VOID DispPublishPanelState(BOOLEAN Force)
+  F 2529: static VOID DispPanelStateReqCb(PVOID CallbackContext, PVOID Argument1, PVOID Argument2)
+  F 2541: static NTSTATUS DispConsoleDisplayCb(LPCGUID SettingGuid, PVOID Value, ULONG ValueLength, PVOID Context);
+  F 2543: NTSTATUS DispStart(PDXGKRNL_INTERFACE Dxgk)
+  F 2910: VOID DispStop(VOID)
+  F 3074: VOID DispGetPostInfo(DXGK_DISPLAY_INFORMATION *Info)
+  F 3081: VOID DispAllocDestroyed(A740_ALLOCATION *Al)
+  F 3166: BOOLEAN DispScanoutBusy(const A740_BO *Bo, PBOOLEAN VsyncWake)
+  F 3210: static BOOLEAN DispIsBoScanningWithFlipInFlight(const A740_BO *Bo, BOOLEAN AllowNoFlipSkip, BOOLEAN *OutHasPendingDiff, BOOLEAN *OutSkippedDeadlock)
+  F 3271: VOID DispWaitBoNotScanning(A740_BO *Bo, ULONG TimeoutMs, BOOLEAN AllowNoFlipSkip)
+  F 3338: BOOLEAN DispIsOwnerAsidScanning(USHORT OwnerAsid)
+  F 3362: VOID DispScanoutLock(VOID)
+  F 3369: VOID DispScanoutUnlock(VOID)
+  F 3376: static VOID DispVsyncRecomputeLocked(BOOLEAN RearmIfRunning)
+  F 3412: VOID DispVsyncEnableSource(UINT SrcId, BOOLEAN Enable)
+  F 3430: VOID DispVsyncEnable(BOOLEAN Enable)
+  F 3435: static VOID CopyRowWithLut(ULONG *Dst, const ULONG *Src, ULONG Pixels)
+  F 3468: static VOID CopyRowRgbaToBgra(ULONG *Dst, const ULONG *Src, ULONG Pixels)
+  F 3501: static VOID CopyRowRgbaWithLut(ULONG *Dst, const ULONG *Src, ULONG Pixels)
+  F 3542: BOOLEAN DispNeedsContiguousScanout(SIZE_T AlignedSize, BOOLEAN ScanoutHint, BOOLEAN SeenHint, BOOLEAN IsCritical)
+  F 3599: BOOLEAN DispNeedsWcScanout(SIZE_T AlignedSize, BOOLEAN ScanoutHint, BOOLEAN SeenHint, BOOLEAN IsCritical)
+  F 3624: static VOID DispScaleRow4x(ULONG *RowOut, const ULONG *SrcRow, const ULONG *XMap,
+  F 3678: static VOID DispComputeAspectRect(ULONG SrcW, ULONG SrcH, ULONG DstW, ULONG DstH,
+  F 3688: static VOID DispComputePanelRect(ULONG SrcW, ULONG SrcH, ULONG DstW, ULONG DstH,
+  F 3701: static VOID DispBlitCloneSlice(CLONE_SLICE_JOB *Job, ULONG *RowBuf)
+  F 3774: static ULONG DispBlitCloneDualDirty(
+  F 3862: static VOID DispLoadScaleSrcRow(ULONG *DstBuf, const UCHAR *Src, ULONG Sy, ULONG SrcW, ULONG SrcPitch, BOOLEAN IsRgba)
+  F 3875: static VOID DispBlitScaledAspect(PUCHAR Dst, ULONG DstW, ULONG DstH, ULONG DstPitch,
+  F 4011: VOID DispPresentRects(A740_ALLOCATION *Dst, const UCHAR *DstPixels, const RECT *Rects, ULONG Count)
+  F 4158: static BOOLEAN DispComputeDirectScanoutPa(ULONGLONG MdlBasePa, ULONGLONG BoSize, BOOLEAN HasBo,
+  F 4190: static BOOLEAN DispTryZeroCopyDirectScanout(A740_ALLOCATION *Al, ULONG SrcPitch, ULONG CopyW, ULONG CopyH,
+  F 4366: static BOOLEAN DispTryImmediateDirectFlip(A740_ALLOCATION *Al, PHYSICAL_ADDRESS PrimaryAddr, ULONGLONG PresentId)
+  F 4512: static ULONG DispPanelScanoutLocked(VOID);
+  F 4513: static ULONG DispDpScanoutLocked(VOID);
+  F 4515: static VOID DispAcknowledgePanelFlip(VOID)
+  F 4526: static VOID DispRunScanout(BOOLEAN IsDpTarget)
+  F 4571: VOID DispScanoutWork(VOID)
+  F 4576: static ULONG DispPanelScanoutLocked(VOID)
+  F 4985: VOID DispSystemDisplayEnable(VOID)
+  F 5001: VOID DispSystemWrite(PVOID Src, UINT W, UINT H, UINT Stride, UINT X, UINT Y)
+  F 5028: static uint32_t DispMdpIoRd32(void *ctx, A740_DP_MMIO_REGION reg, uint32_t off)
+  F 5038: static void DispMdpIoWr32(void *ctx, A740_DP_MMIO_REGION reg, uint32_t off, uint32_t val)
+  F 5048: static void DispMdpIoUdelay(void *ctx, uint32_t us)
+  F 5061: static VOID DispDpMakeMdpIo(A740_DP_HW_IO *io)
+  F 5069: static VOID DispDpResetCloneSwapState(VOID)
+  F 5079: static ULONG DispDpWaitCloneFlipLatch(VOID)
+  F 5111: static VOID DispDpFreeCloneBack(VOID)
+  F 5132: static BOOLEAN DispDpEnsureCloneBack(UINT W, UINT H)
+  F 5206: static VOID DispDpFreeStaging(VOID)
+  F 5227: static BOOLEAN DispDpEnsureStaging(UINT W, UINT H)
+  F 5312: static VOID DispDpPipelineDisable(VOID)
+  F 5340: VOID DispDpQuiescePipelineBeforeClockGate(VOID)
+  F 5363: static BOOLEAN DispDpPipelineEnable(const A740_DP_TIMING *Timing)
+  F 5456: static BOOLEAN DispTryImmediateDpDirectFlip(A740_ALLOCATION *Al, PHYSICAL_ADDRESS PrimaryAddr, ULONGLONG PresentId)
+  F 5548: static VOID DispDpScanoutWork(VOID)
+  F 5553: static ULONG DispDpScanoutLocked(VOID)
+  F 5757: VOID DispNotifyDpHotplug(BOOLEAN Connected)
+  F 5805: NTSTATUS DispSetSourceAddress(const DXGKARG_SETVIDPNSOURCEADDRESS *A)
+  F 5887: static VOID DispEnterLowPower(VOID)
+  F 5918: BOOLEAN DispIsLowPower(VOID)
+  F 5923: static VOID DispExitLowPower(VOID)
+  F 5944: static NTSTATUS DispConsoleDisplayCb(LPCGUID SettingGuid, PVOID Value, ULONG ValueLength, PVOID Context)
+  F 5963: NTSTATUS DispSetPowerState(ULONG Uid, DEVICE_POWER_STATE Ps)
+  F 6052: UINT DispGetTargetHz(VOID)
+  F 6058: UINT DispGetSourceRefreshHz(UINT SrcId)
+  F 6099: NTSTATUS DispSetVisibility(const DXGKARG_SETVIDPNSOURCEVISIBILITY *A)
+  F 6184: static NTSTATUS DispApplyGammaRamp(const D3DKMDT_GAMMA_RAMP *Ramp, BOOLEAN Kick)
+  F 6247: NTSTATUS DispUpdateActiveVidPnPresentPath(const DXGKARG_UPDATEACTIVEVIDPNPRESENTPATH *A)
+  F 6283: static VOID DispInspectVidPnTopology(PDXGKRNL_INTERFACE Dxgk, D3DKMDT_HVIDPN VidPn,
+  F 6421: static VOID DispDsiResetCmdFifo(volatile UCHAR *Dsi)
+  F 6429: static VOID DispWaitActiveLine(ULONG MinLine, ULONG MaxLine)
+  F 6443: static BOOLEAN DispDsiSendBroadcastHsDcs(volatile UCHAR *Dsi0, volatile UCHAR *Dsi1,
+  F 6531: static BOOLEAN DispHwSetRefreshHz(UINT Hz)
+  F 6666: NTSTATUS DispCommitVidPn(PDXGKRNL_INTERFACE Dxgk, const DXGKARG_COMMITVIDPN *A)
+  F 6923: static VOID FillVideoSignal(D3DKMDT_VIDEO_SIGNAL_INFO *V, UINT Hz)
+  F 6944: static VOID FillVideoSignalFromDpTiming(D3DKMDT_VIDEO_SIGNAL_INFO *V, const A740_DP_TIMING *T)
+  F 6969: static NTSTATUS AddSourceModes(const DXGK_VIDPN_INTERFACE *VidPnIf, D3DKMDT_HVIDPN VidPn,
+  F 7129: static NTSTATUS AddTargetModes(const DXGK_VIDPN_INTERFACE *VidPnIf, D3DKMDT_HVIDPN VidPn,
+  F 7220: NTSTATUS DispEnumCofuncModality(PDXGKRNL_INTERFACE Dxgk, const DXGKARG_ENUMVIDPNCOFUNCMODALITY *A)
+  F 7404: static NTSTATUS DispAddTopologyPath(const DXGK_VIDPNTOPOLOGY_INTERFACE *TopoIf,
+  F 7461: NTSTATUS DispRecommendVidPnTopology(PDXGKRNL_INTERFACE Dxgk, const DXGKARG_RECOMMENDVIDPNTOPOLOGY *A)
+  F 7510: static NTSTATUS DispCreateAndPinSourceMode(const DXGK_VIDPN_INTERFACE *VidPnIf, D3DKMDT_HVIDPN VidPn,
+  F 7554: static NTSTATUS DispCreateAndPinTargetMode(const DXGK_VIDPN_INTERFACE *VidPnIf, D3DKMDT_HVIDPN VidPn,
+  F 7596: NTSTATUS DispRecommendFunctionalVidPn(PDXGKRNL_INTERFACE Dxgk, const DXGKARG_RECOMMENDFUNCTIONALVIDPN *A)
+  F 7659: NTSTATUS DispRecommendMonitorModes(const DXGKARG_RECOMMENDMONITORMODES *A)
+  F 7724: NTSTATUS DispQueryChildRelations(PDXGK_CHILD_DESCRIPTOR Rel, ULONG Size)
+  F 7752: NTSTATUS DispQueryChildStatus(PDXGK_CHILD_STATUS St)
+  F 7777: NTSTATUS DispQueryDeviceDescriptor(ULONG Uid, PDXGK_DEVICE_DESCRIPTOR Desc)
+  F 7859: NTSTATUS DispGetScanLine(DXGKARG_GETSCANLINE *A)
+  F 7938: static BOOLEAN GuidEq(const GUID *A, const GUID *B)
+  F 7943: static VOID DispBrightnessRef(PVOID Context)
+  F 7948: static VOID DispBrightnessDeref(PVOID Context)
+  F 7953: static NTSTATUS DispGetPossibleBrightness(PVOID Context, ULONG BufferSize, PUCHAR LevelCount,
+  F 7972: static NTSTATUS DispSetBrightness(PVOID Context, UCHAR Brightness)
+  F 7999: static NTSTATUS DispGetBrightness(PVOID Context, PUCHAR Brightness)
+  F 8009: static NTSTATUS DispGetBrightnessCaps(PVOID Context, DXGK_BRIGHTNESS_CAPS *BrightnessCaps)
+  F 8020: static NTSTATUS DispSetBrightnessState(PVOID Context, DXGK_BRIGHTNESS_STATE *BrightnessState)
+  F 8027: static NTSTATUS DispSetBacklightOptimization(PVOID Context, DXGK_BACKLIGHT_OPTIMIZATION_LEVEL OptimizationLevel)
+  F 8034: static NTSTATUS DispGetBacklightReduction(PVOID Context, DXGK_BACKLIGHT_INFO *BacklightInfo)
+  F 8055: NTSTATUS DispQueryInterface(PVOID Ctx, PQUERY_INTERFACE Qi)
+  F 8110: static BOOLEAN DispIsTarget0CloneMode(VOID)
+  F 8118: static BOOLEAN DispIsTarget0ScaledMode(VOID)
+  F 8140: static BOOLEAN DispRemapScaledMpoPlaneToPanel(A740_MPO_PLANE_IN *P, ULONG PanelW, ULONG PanelH)
+  F 8152: static BOOLEAN DispPreparePanelPlanes(A740_MPO_PLANE_IN *Planes, ULONG Count, ULONG W, ULONG H)
+  F 8165: static BOOLEAN DispMpoResolveAllocIova(A740_ALLOCATION *Al, BOOLEAN AllowPassiveMap, ULONG *OutIova)
+  F 8216: static VOID DispMpoPopulatePlaneIn(
+  F 8273: static BOOLEAN DispMpoSnapshotLayers(A740_MPO_LAYER_STATE Out[DPU9_MPO_MAX_PLANES], LONG *OutSeq)
+  F 8293: static VOID DispLogQseedReconfig(const A740_MPO_FRAME_PLAN *Plan)
+  F 8314: static VOID DispMpoCommitPlanLocked(
+  F 8422: static BOOLEAN DispTryQseed4ScaledScanout(
+  F 8549: static BOOLEAN DispTryImmediateMpoCommit(LONG SnapSeq)
+  F 8632: static VOID DispYieldMpoSnapshot(VOID)
+  F 8641: static BOOLEAN DispWaitTeardownFence(ULONG Fence)
+  F 8652: static BOOLEAN DispCommitMpoSnapshotPassive(ULONG *OutWaitFence)
+  F 8894: NTSTATUS DispGetMultiPlaneOverlayCaps(DXGKARG_GETMULTIPLANEOVERLAYCAPS *A)
+  F 8932: NTSTATUS DispGetPostCompositionCaps(DXGKARG_GETPOSTCOMPOSITIONCAPS *A)
+  F 8942: NTSTATUS DispCheckMultiPlaneOverlaySupport3(DXGKARG_CHECKMULTIPLANEOVERLAYSUPPORT3 *A)
+  F 9106: NTSTATUS DispSetVidPnSourceAddressWithMultiPlaneOverlay3(DXGKARG_SETVIDPNSOURCEADDRESSWITHMULTIPLANEOVERLAY3 *A)
+  F 9261: VOID DispSetPanelStretchFill(ULONG StretchFill, BOOLEAN Persist)
+=== FILE: ddi.c (2798 lines) ===
+  F   28: static BOOLEAN AdvanceFenceRoutine(PVOID Ctx)
+  F   39: static BOOLEAN NotifyRoutine(PVOID Ctx)
+  F   73: static VOID AdvanceAbortedFence(A740_ADAPTER *A, ULONG NodeOrdinal, ULONG AbortedFence)
+  F   88: static VOID CompleteFenceEx(A740_ADAPTER *A, ULONG NodeOrdinal, ULONG Fence, BOOLEAN IsPreempt)
+  F  113: static VOID CompleteFence(A740_ADAPTER *A, ULONG NodeOrdinal, ULONG Fence)
+  F  118: static VOID PreemptFence(A740_ADAPTER *A, ULONG NodeOrdinal, ULONG Fence)
+  F  123: static VOID FenceDone(PVOID Ctx, ULONG NodeOrdinal, ULONG Fence, BOOLEAN IsPreempt)
+  F  128: static BOOLEAN TgWideContainsAsciiI(const WCHAR *Buf, ULONG CharCount, const CHAR *Needle)
+  F  148: static VOID TgSetRegValue(HANDLE hKey, const WCHAR *Name, ULONG Type, const VOID *Data, ULONG DataSize)
+  F  155: static VOID TgEnsureOpenGlDriver(HANDLE hKey, const WCHAR *Name, const WCHAR *Default, ULONG Bytes)
+  F  177: static VOID TgMigrateLegacyUmdRegistry(PDEVICE_OBJECT Pdo)
+  F  233: static NTSTATUS TgAddDevice(const PDEVICE_OBJECT Pdo, PVOID *Ctx)
+  F  247: static NTSTATUS TgStartDevice(const PVOID Ctx, PDXGK_START_INFO StartInfo, PDXGKRNL_INTERFACE Dxgk,
+  F  285: static NTSTATUS TgStopDevice(const PVOID Ctx)
+  F  311: static NTSTATUS TgRemoveDevice(const PVOID Ctx)
+  F  320: static NTSTATUS TgDispatchIoRequest(const PVOID Ctx, ULONG Src, PVIDEO_REQUEST_PACKET Vrp)
+  F  328: static BOOLEAN TgInterruptRoutine(const PVOID Ctx, ULONG Msg)
+  F  342: static VOID TgDpcRoutine(const PVOID Ctx)
+  F  351: static NTSTATUS TgSetPowerState(const PVOID Ctx, ULONG Uid, DEVICE_POWER_STATE Ps, POWER_ACTION Action)
+  F  358: static VOID TgResetDevice(const PVOID Ctx)
+  F  363: static VOID TgUnload(VOID)
+  F  377: static NTSTATUS TgQueryInterface(const PVOID Ctx, PQUERY_INTERFACE Qi)
+  F  411: static NTSTATUS QueryAdapterInfoInner(const A740_ADAPTER *A, const DXGKARG_QUERYADAPTERINFO *Q)
+  F  754: static BOOLEAN WstrEndsWithI(const WCHAR *Buf, USHORT Chars, const WCHAR *Suffix)
+  F  776: static BOOLEAN DetectCriticalProcess(VOID)
+  F  886: static VOID GartMap(SIZE_T OffsetInPages, PMDL Mdl, ULONG MdlOffset, SIZE_T Pages)
+  F  909: static VOID GartUnmap(SIZE_T OffsetInPages, SIZE_T Pages)
+  F  973: VOID GartUnmapVa(PVOID Va, PMDL Mdl)
+  F 1000: static VOID AllocUnmapPt(A740_ALLOCATION *Al)
+  F 1018: static VOID AllocUnmapAperture(A740_ALLOCATION *Al)
+  F 1037: static VOID AllocMapAperture(A740_ALLOCATION *Al, PMDL Mdl, ULONG MdlOffset, SIZE_T Pages)
+  F 1069: static VOID AllocRelease(A740_ALLOCATION *Al)
+  F 2494: static NTSTATUS TgQueryChildRelations(const PVOID Ctx, PDXGK_CHILD_DESCRIPTOR Rel, ULONG Size)
+  F 2500: static NTSTATUS TgQueryChildStatus(const PVOID Ctx, PDXGK_CHILD_STATUS St, BOOLEAN NonDestructive)
+  F 2507: static NTSTATUS TgQueryDeviceDescriptor(const PVOID Ctx, ULONG Uid, PDXGK_DEVICE_DESCRIPTOR Desc)
+  F 2661: static NTSTATUS TgStopDeviceAndReleasePostDisplayOwnership(PVOID Ctx, D3DDDI_VIDEO_PRESENT_TARGET_ID TargetId,
+  F 2672: static NTSTATUS TgSystemDisplayEnable(PVOID Ctx, D3DDDI_VIDEO_PRESENT_TARGET_ID TargetId,
+  F 2689: static VOID TgSystemDisplayWrite(PVOID Ctx, PVOID Src, UINT W, UINT H, UINT Stride, UINT X, UINT Y)
+  F 2697: NTSTATUS DriverEntry(PDRIVER_OBJECT DriverObject, PUNICODE_STRING RegistryPath)
+=== FILE: msm.c (5592 lines) ===
+  F  118: static VOID MsmWakeScanoutWaiters(BOOLEAN ConsumerOnly)
+  F  132: static VOID MsmScanoutDpc(PKDPC Dpc, PVOID Context, PVOID Arg1, PVOID Arg2)
+  F  137: VOID MsmNotifyConsumerProgress(VOID)
+  F  143: VOID MsmNotifyScanout(VOID)
+  F  152: static VOID MsmShrinkerStart(VOID);
+  F  153: static VOID MsmShrinkerStop(VOID);
+  F  154: static VOID MsmDmaBufInit(VOID);
+  F  155: static VOID MsmDmaBufCleanup(VOID);
+  F  157: static VOID MsmDwmComposeWakeDpcRoutine(
+  F  172: VOID MsmNotifyCompositorFlip(VOID)
+  F  194: static ULONG MsmWaitDwmComposeIdle(ULONG LastSeenSeq, ULONG TimeoutMs)
+  F  274: VOID MsmResetLastOwner(VOID)
+  F  279: static VOID MsmStartCompose(VOID)
+  F  291: VOID MsmInit(VOID)
+  F  341: static ULONG MsmStrLen(const CHAR *S, ULONG MaxLen)
+  F  408: static BOOLEAN OwnerIsCritical(PVOID Owner)
+  F  417: static VOID BoAccountAddLocked(USHORT Asid, SIZE_T Size)
+  F  425: static VOID BoAccountSubLocked(USHORT Asid, SIZE_T Size)
+  F  435: static VOID BoPendingRelease(SIZE_T Size)
+  F  459: static VOID BoUnmapDetachedMaps(PLIST_ENTRY MapList, PMDL Mdl, SIZE_T Size, BOOLEAN ReplaceWithDummy)
+  F  506: static VOID BoUnmapDetachedVmas(PLIST_ENTRY VmaList, SIZE_T Size)
+  F  523: static VOID BoDetachMapsLocked(A740_BO *Bo, PEPROCESS OnlyProcess, PLIST_ENTRY OutList)
+  F  539: static VOID BoUpdateSharedListLocked(A740_BO *Bo)
+  F  565: static VOID BoDetachAllVmasLocked(A740_BO *Bo, PLIST_ENTRY OutList)
+  F  580: static VOID BoRemoveFromPurgeLruLocked(A740_BO *Bo)
+  F  597: static VOID BoTrackAsid(A740_BO *Bo, USHORT Asid)
+  F  622: static ULONG BoMaxInFlightFenceLocked(A740_BO *Bo)
+  F  652: static VOID MsmSleepUs(ULONG Us);
+  F  654: static NTSTATUS BoEnsureResidentLocked(A740_BO *Bo);
+  F  655: static BOOLEAN BoWaitEvictNotBusyLocked(A740_BO *Bo);
+  F  656: static VOID BoFreeEvictBacking(PVOID Section, PUCHAR Bitmap);
+  F  660: static VOID BoFreeLockedEx(A740_BO *Bo, BOOLEAN ForceCleanup, BOOLEAN ReplaceWithDummy)
+  F  778: static VOID BoFreeLocked(A740_BO *Bo, BOOLEAN ForceCleanup)
+  F  785: static NTSTATUS BoEnsureVmaLocked(A740_BO *Bo, A740_AS *As, PULONGLONG OutIova)
+  F  908: static BOOLEAN OwnHasLocked(PVOID Owner, A740_BO *Bo)
+  F  925: static BOOLEAN OwnAdd(PVOID Owner, A740_BO *Bo)
+  F  952: static BOOLEAN OwnDel(PVOID Owner, A740_BO *Bo)
+  F  974: static BOOLEAN OwnHasAnyProcessLocked(PVOID Owner, A740_BO *Bo)
+  F  990: static BOOLEAN OwnProcessStillHoldsLocked(PEPROCESS Proc, A740_BO *Bo)
+  F 1006: static VOID BoFreeLocked(A740_BO *Bo, BOOLEAN ForceCleanup);
+  F 1007: static VOID BoFreeLockedEx(A740_BO *Bo, BOOLEAN ForceCleanup, BOOLEAN ReplaceWithDummy);
+  F 1009: static VOID MsmSleepUs(ULONG Us)
+  F 1020: static BOOLEAN BoWaitInFlightLocked(A740_BO *Bo, A740_AS *As)
+  F 1059: static VOID BoDetachAsVmaLocked(A740_BO *Bo, A740_AS *As, PLIST_ENTRY OutList)
+  F 1078: VOID MsmReleaseOwner(PVOID Owner)
+  F 1230: static ULONGLONG MsmMaxBoBytes(VOID)
+  F 1366: static BOOLEAN BoPageIsNonZero(const UCHAR *Page)
+  F 1377: static VOID BoFreeEvictBacking(PVOID Section, PUCHAR Bitmap)
+  F 1387: static BOOLEAN BoCanEvictLocked(A740_BO *Bo, ULONGLONG Now100ns, ULONGLONG MinIdle100ns)
+  F 1412: static BOOLEAN BoWaitEvictNotBusyLocked(A740_BO *Bo)
+  F 1433: static NTSTATUS BoEnsureResidentLocked(A740_BO *Bo)
+  F 1833: VOID MsmNotifyShrinkWake(VOID)
+  F 1840: static VOID MsmShrinkerThread(PVOID Ctx)
+  F 1909: static VOID MsmShrinkerStart(VOID)
+  F 1919: static VOID MsmShrinkerStop(VOID)
+  F 1931: VOID MsmGetMemoryStats(PULONG OutBoCount, PULONGLONG OutBoBytes, PULONGLONG OutDontNeedBytes)
+  F 1941: ULONG MsmReadIovaDwords(ULONGLONG Ttbr0Pa, ULONGLONG Iova, PULONG OutDwords, ULONG MaxDwords)
+  F 1989: static VOID MsmLogBoSummaryLocked(PCSTR Tag)
+  F 2057: static BOOLEAN MsmHasScanoutHint(PVOID Tid)
+  F 2068: static VOID MsmSetScanoutHint(PVOID Tid, BOOLEAN Enable)
+  F 2093: static NTSTATUS GemNew(struct drm_msm_gem_new *A, PVOID Owner)
+  F 2406: static NTSTATUS GemInfo(struct drm_msm_gem_info *A, PVOID Owner)
+  F 2748: static NTSTATUS Mmap(struct topazgpu_mmap *A)
+  F 2824: static NTSTATUS Munmap(struct topazgpu_mmap *A)
+  F 2868: static VOID SyncobjRetireLocked(A740_SYNCOBJ *S)
+  F 2898: static BOOLEAN SyncobjCheckPointLocked(A740_SYNCOBJ *S, ULONGLONG Point, ULONG Flags, PULONG OutFence)
+  F 2948: static VOID SyncobjSignalPointLocked(A740_SYNCOBJ *S, ULONGLONG Point, ULONG Fence, ULONG QueueTag)
+  F 2995: static ULONG SyncobjTimeoutMs(__s64 AbsTimeoutNsec)
+  F 3009: static NTSTATUS SyncobjWaitArray(const __u32 *Handles, const __u64 *Points, ULONG Count,
+  F 3119: static NTSTATUS SyncobjHandleIoctl(ULONG Nr, PVOID Data, PVOID Owner)
+  F 3334: static VOID SubmitSlabRelease(UCHAR *Slab, BOOLEAN Cacheable)
+  F 3357: static VOID SubmitCheckFence(SUBMIT_DEPS *Deps, ULONG Ring, ULONG Fence)
+  F 3373: static VOID SubmitCollectDepsLocked(SUBMIT_DEPS *Deps, A740_BO **Bos, ULONG Count,
+  F 3409: static NTSTATUS SubmitWaitInputs(const struct drm_msm_gem_submit_syncobj *Inputs,
+  F 3427: static VOID SubmitLock(PKMUTEX Lock, ULONGLONG *Elapsed)
+  F 3434: static NTSTATUS Submit(struct drm_msm_gem_submit *A, PVOID Owner, A740_SUBMIT_TIMING *Timing)
+  F 3911: static NTSTATUS VmBind(struct drm_msm_vm_bind *A, PVOID Owner)
+  F 4141: static NTSTATUS GetParam(struct drm_msm_param *A)
+  F 4168: static ULONG ComputeWaitMs(const struct drm_msm_timespec *Ts)
+  F 4203: static int NtStatusToErrno(NTSTATUS St)
+  F 4224: VOID MsmMarkRedirected(A740_BO *Bo)
+  F 4229: static BOOLEAN MsmConsumerBusyLocked(A740_BO *Bo)
+  F 4246: static VOID MsmScanoutWake(PEX_TIMER Timer, PVOID Context)
+  F 4252: static VOID MsmWaitScanoutChange(void *Context, __u64 Slice)
+  F 4278: static VOID MsmEndScanoutWait(MSM_SCANOUT_WAIT *Wait)
+  F 4327: NTSTATUS MsmEscape(struct topazgpu_escape *E, PVOID Owner)
+  F 4877: VOID MsmEnsureStarted(VOID)
+  F 4903: static VOID MsmDmaBufCallback(PVOID CallbackContext, PVOID Argument1, PVOID Argument2)
+  F 4980: static VOID MsmDmaBufInit(VOID)
+  F 4998: static VOID MsmDmaBufCleanup(VOID)
+  F 5010: VOID MsmCleanup(VOID)
+  F 5089: VOID MsmBoRelease(A740_BO *Bo)
+  F 5101: static ULONG MsmBoLastFenceFast(A740_BO *Bo);
+  F 5103: static ULONG MsmReadPresentFence(A740_ALLOCATION *Al, BOOLEAN Locked)
+  F 5118: ULONG MsmPresentFence(A740_ALLOCATION *Al)
+  F 5129: BOOLEAN MsmTryPresentReady(A740_ALLOCATION *Al)
+  F 5141: static ULONG MsmBoLastFenceFast(A740_BO *Bo)
+  F 5313: VOID MsmRemapAllBos(VOID)
+  F 5343: BOOLEAN MsmWantWcForVidMm(SIZE_T AlignedSize, ULONG GemFlags, BOOLEAN IsCritical)
+  F 5371: VOID MsmBoVidMmCommitPages(A740_BO *Bo, PVOID BackingAlloc, PMDL Mdl)
+  F 5487: VOID MsmBoVidMmEvictPages(A740_BO *Bo, PVOID BackingAlloc, BOOLEAN DetachOwner)
+=== FILE: a740_sched.c (1103 lines) ===
+  D  344: #define A740_D3DFMT_NV12       0x3231564Eu /* MAKEFOURCC('N','V','1','2') */
+  F    6: uint32_t A740SchedClampPrio(uint32_t prio)
+  F   11: void A740SchedInit(A740_SCHED_STATE *s)
+  F   33: void A740PreemptRecordInit(A740_PREEMPT_RECORD *rec,
+  F   55: void A740PreemptSmmuInfoInit(A740_CP_SMMU_INFO *info,
+  F   69: uint32_t A740BuildPreemptPostamble(uint32_t *out_dw, uint32_t cap_dw)
+  F   88: uint32_t A740EmitSetPseudoReg(uint32_t *out_dw,
+  F  117: void A740SchedOnSubmit(A740_SCHED_STATE *s, uint32_t prio, uint32_t fence)
+  F  127: void A740SchedOnComplete(A740_SCHED_STATE *s, uint32_t prio, uint32_t fence)
+  F  138: uint32_t A740SchedPickNextRing(const A740_SCHED_STATE *s)
+  F  150: int A740SchedBeginPreempt(A740_SCHED_STATE *s, uint32_t target_ring)
+  F  166: int A740SchedMarkPending(A740_SCHED_STATE *s)
+  F  175: int A740SchedCompletePreempt(A740_SCHED_STATE *s)
+  F  192: void A740SchedFaultPreempt(A740_SCHED_STATE *s)
+  F  199: int A740PreemptCanSwitchCurRing(int need_progress,
+  F  225: int A740PreemptIsBvYieldHazard(const uint32_t *ring_dw,
+  F  287: int A740PreemptIsHwAlreadyOnNextRing(uint64_t hw_rbase,
+  F  321: void A740IfpcFStateToOpp(uint32_t fstate, uint32_t *out_gpu_lvl, uint32_t *out_bw_lvl, uint64_t *out_freq_hz)
+  F  346: int A740DpuValidateMpoPlane(int32_t src_w, int32_t src_h,
+  F  385: uint32_t A740Pm4Parity(uint32_t v)
+  F  392: uint32_t A740Pm4Type7(uint32_t opcode, uint32_t count)
+  F  400: uint64_t A740BuildArm64Pte(uint64_t phys_addr,
+  F  432: uint32_t A740EmitSmmuTableUpdate(uint32_t *out_dw,
+  F  521: void A740AsidPoolInit(A740_ASID_POOL *pool)
+  F  549: void A740AsidFree(A740_ASID_POOL *pool, uint16_t asid)
+  F  564: void A740VmInit(A740_VM_SPACE *vm, uint16_t asid, uint64_t ttbr0_pa)
+  F  584: static int a740_vm_find_free_slot(const A740_VM_SPACE *vm)
+  F  595: int A740VmUnmapRange(A740_VM_SPACE *vm, uint64_t va, uint64_t size)
+  F  659: int A740VmMapRange(A740_VM_SPACE *vm, uint64_t va, uint64_t pa, uint64_t size, uint32_t flags)
+  F  710: int A740VmResolveVa(const A740_VM_SPACE *vm, uint64_t va, uint64_t *out_pa, uint32_t *out_flags)
+  F  732: void A740VmFlushTlb(A740_VM_SPACE *vm)
+  F  741: int A740PtWalk3Level(const uint64_t *root_l1,
+  F  784: uint32_t A740BuildSplitSmmuTcr(uint32_t ias_bits, int coherent_walk)
+  F  838: int A740DcvsShouldWakeBoost(int gpu_inactive, uint32_t cur_opp_idx,
+  F  850: uint64_t A740DcvsWakeBoostMinHz(uint64_t base_opp_hz, uint64_t min_floor_hz)
+  F  856: uint32_t A740MapHashBucket(uint64_t proc_key, uint64_t user_va, uint32_t bucket_mask)
+  F  868: uint32_t A740BcmTcsCmd(int commit, int valid, uint32_t vote_x, uint32_t vote_y)
+  F  878: uint32_t A740BcmComputeVote(uint32_t bw_kbps, uint32_t buswidth,
+  F  898: void A740BuildDdrBwEntry(uint32_t bw_kbps,
+  F  927: void A740BuildSm8550AcdPayload(uint32_t out_pay[A740_HFI_ACD_PAYLOAD_DWORDS])
+  F  951: void A740GpuThermalReset(A740_GPU_THERMAL_STATE *st)
+  F  973: int A740GpuThermalStep(A740_GPU_THERMAL_STATE *st, int32_t peak_mc,
+  F 1050: uint32_t A740DcvsComputeWaitMs(int hw_ready, int hw_wedged, uint32_t active_fstate,
+  F 1071: uint64_t A740GicPickHealRouter(uint64_t cur_router, uint64_t cur_mpidr)
+  F 1078: int A740HangcheckShouldExtend(uint32_t prev_done_fence, uint32_t cur_done_fence,
+=== FILE: dbygpu.c (12486 lines) ===
+  D   38: #define EG_NODE_COUNT       3u              // 0x0549: Node 0=3D, Node 1=Copy/Paging, Node 2=3D Async
+  D   40: #define EG_APERTURE_SIZE    (1536u * 1024u * 1024u) // 0x053D: 1.5 GiB UMA aperture (matches Adreno740-KMD floor)
+  D   41: #define EG_PAGING_BUF_SIZE  0x10000u
+  D   42: #define EG_DMA_BUF_SIZE     0x10000u
+  D   85: #define SM8250_GICD_PA          0x17A00000ULL
+  D   86: #define SM8250_GICD_SIZE        0x00010000UL
+  D   87: #define SM8250_GIC_INTID_GPU    332u        // SPI 300 = 32 + 300 (GSIV 0x14C)
+  D  366: #define EG_PREEMPT_QUEUE    8u              // 0x0548 (S-C2): FIFO for concurrent PreemptCommand
+  D  608: #define EG_ALLOC_MAGIC 0x434c4145u          // 'EALC'
+  D  621: #define EG_STDALLOC_MAGIC   0x44545345u     // 'ESTD'
+  D  629: #define EG_FB_PA            0x9C000000ull
+  D  633: #define EG_FB_SIZE          (EG_FB_PITCH * EG_FB_H)     // 0xFA0000
+  D  644: #define EG_GPU_PA           0x03D00000ull
+  D  645: #define EG_GPU_LEN          0x40000u
+  D  646: #define EG_SMMU_PA          0x03DA0000ull
+  D  647: #define EG_SMMU_LEN         0x10000u
+  D  648: #define EG_GPUCC_PA         0x03D90000ull
+  D  649: #define EG_GPUCC_LEN        0x2000u
+  D  653: #define EG_MDSS_PA          0x0AE00000ull
+  D  654: #define EG_MDSS_LEN         0x80000u
+  D  655: #define EG_DPU              0x1000u
+  D  656: #define EG_GX_GDSCR         0x100Cu         // bit 31: GX rail on
+  D  657: #define EG_SMMU_SIDR1       0x024u
+  D  666: #define EG_RBBM_INT_CLEAR_CMD         0x0037u
+  D  667: #define EG_RBBM_INT_0_MASK            0x0038u
+  D  668: #define EG_RBBM_INT_0_STATUS          0x0201u
+  D  674: #define EG_RBBM_INT_CP_CACHE_FLUSH_TS 0x00100000u
+  D  678: #define EG_RBBM_STATUS                0x0210u
+  D  679: #define EG_RBBM_STATUS_SHADER_ACTIVE  0x001FFC00u
+  D  680: #define EG_CP_RB_BASE                 0x0800u
+  D  681: #define EG_CP_RB_RPTR                 0x0806u
+  D  682: #define EG_CP_RB_WPTR                 0x0807u
+  D  683: #define EG_CP_HW_FAULT                0x0821u
+  D  684: #define EG_CP_IB1_BASE_LO             0x08B2u
+  D  685: #define EG_CP_IB1_BASE_HI             0x08B3u
+  D  686: #define EG_CP_IB1_REM_SIZE            0x08B4u
+  D  687: #define EG_UCHE_CLIENT_PF             0x0E19u
+  D  689: #define EG_PEP_RING_VA      0x01100000u
+  D  690: #define EG_PEP_SCRATCH_VA   0x01200000u
+  D  692: #define EG_RING_DWORDS      0x2000u
+  D  693: #define EG_TEST_VA          0x40000000u     // level 1 index 1: the PEP only uses index 0
+  D  694: #define EG_TEST_BYTES       0x4000u         // 64 x 64 RGBA8
+  D  695: #define EG_PM4_ME_INIT      0x70C80008u     // first dword of the PEP's ring
+  D  976: #define EG_FB2_PA           0x9B000000ull
+  D 1112: #define EG_FB1_PA           (EG_FB_PA + 0x1000000ull)
+  D 1113: #define EG_DPU_CTL_PAGE_PA  0x0AE02000ull           // DPU + 0x1000
+  D 1114: #define EG_DPU_VIG0_PAGE_PA 0x0AE05000ull           // DPU + 0x4000
+  D 1115: #define EG_DPU_VIG1_PAGE_PA 0x0AE07000ull           // DPU + 0x6000
+  D 1293: #define EG_INTF1_PAGE_PA     0x0AE6B000ull
+  D 1295: #define EG_INTF2_PAGE_PA     0x0AE6C000ull
+  D 1297: #define EG_DSI0_PAGE_PA      0x0AE94000ull
+  D 1298: #define EG_DSI1_PAGE_PA      0x0AE96000ull
+  D 1299: #define EG_DSI6G_CTRL        0x0004u
+  D 1300: #define EG_DSI6G_STATUS      0x0008u
+  D 1301: #define EG_DSI6G_FIFO_STATUS 0x000Cu
+  D 1302: #define EG_DSI6G_VID_TOTAL   0x002Cu
+  D 1303: #define EG_DSI6G_CMD_DMA     0x003Cu
+  D 1304: #define EG_DSI6G_DMA_LEN     0x004Cu
+  D 1305: #define EG_DSI6G_TRIG_CTRL   0x0084u
+  D 1306: #define EG_DSI6G_SW_TRIG     0x0090u
+  D 1307: #define EG_DSI6G_SCHED_CTRL  0x0100u
+  D 1308: #define EG_DSI6G_SCHED_CTRL2 0x0104u
+  D 1309: #define EG_DSI6G_INT_CTRL    0x0110u
+  D 1310: #define EG_DSI6G_TPG_CTRL    0x015Cu
+  D 1311: #define EG_DSI6G_TPG_INIT    0x017Cu
+  D 1312: #define EG_DSI6G_TPG_STATUS  0x01DCu
+  D 1313: #define EG_DSI6G_TIMING_FL   0x01E4u
+  D 1314: #define EG_DSI6G_TIMING_DB   0x01E8u
+  D 1315: #define EG_DSI6G_TPG_RESET   0x01ECu
+  D 1316: #define EG_CTL_INTF_FLUSH    0x0110u
+  D 1774: #define EG_APPS_SMMU_PA         0x15000000ull
+  D 1775: #define EG_APPS_SMMU_SZ         0x00100000u
+  D 1776: #define EG_MDSS_PTE_L1_BLOCK_NC 0x0060000000000641ull
+  D 1777: #define EG_MDSS_PTE_L3_PAGE_NC  0x0060000000000643ull
+  D 1778: #define EG_MDSS_SMMU_TCR_39B_NC 0x80802019u
+  D 1779: #define EG_MDSS_SMMU_TCR2_36B   0x00038011u
+  D 1780: #define EG_MDSS_SMMU_SCTLR_S1   0x00001167u
+  D 1782: #define EG_MDSS_DIRECT_L2_COUNT 8u              // 8 x 2 MiB = 16 MiB (4096 pages, covers 1600x2560x4)
+  D 4039: #define EG_CP_ALWAYS_ON     0x0980u         // 64-bit, 19.2 MHz
+  D 4040: #define EG_PERF_CP0         0x0400u         // RBBM_PERFCTR_CP(0), 64-bit
+  D 4041: #define EG_PERF_CP1         0x0402u
+  D 4042: #define EG_PERF_RBBM0       0x041Cu         // RBBM_PERFCTR_RBBM(0)
+  D 4043: #define EG_PERF_RBBM1       0x041Eu
+  D 4044: #define EG_PERF_RBBM2       0x0420u
+  D 4045: #define EG_CP_PERF_SEL0     0x08D0u         // CP_PERFCTR_CP_SEL(0)
+  D 4046: #define EG_RBBM_PERF_SEL0   0x0507u         // RBBM_PERFCTR_RBBM_SEL(0)
+  D 4047: #define EG_RBBM_PERFCTR_CNTL 0x0500u
+  D 5956: #define EG_PTE_NG           (1ull << 11)        // 0x0547 (G-C1): Non-Global for per-ASID user TLB!
+  D 9003: #define EG_IOCTL_DBYBL_GET_INFO     0x00222000u
+  D 9004: #define EG_IOCTL_DBYBL_SET_PERCENT  0x00222004u
+  D 9005: #define EG_IOCTL_DBYBL_SET_POWER    0x00222008u
+  F   78: static VOID EgBlSetPower(ULONG on);
+  F   79: static VOID EgCopyWithGammaLut(volatile UCHAR *dstFb, ULONG dstPitch,
+  F   94: static VOID EgLog(const CHAR *tag, ULONG64 value)
+  F  120: static VOID EgLogFlushNow(VOID);
+  F  121: static VOID EgStopLogThread(VOID);
+  F  133: static VOID EgLogWrite(VOID)
+  F  200: static VOID EgLogFlushNow(VOID)
+  F  207: static VOID EgLogThread(PVOID context)
+  F  448: static BOOLEAN EgDpDisplayCopy(EG_ADAPTER *a, LONG *outSeq);
+  F  451: static VOID EgGicInit(VOID)
+  F  469: static VOID EgGicCleanup(VOID)
+  F  477: static VOID EgGicWaitRwpDirql(VOID)
+  F  491: static VOID EgHealGicSpiDirql(ULONG intId)
+  F  547: static BOOLEAN EgGicHealSyncCb(PVOID ctx)
+  F  702: static ULONG EgGpuRead(EG_HW *hw, ULONG reg)
+  F  707: static VOID EgGpuWrite(EG_HW *hw, ULONG reg, ULONG value)
+  F  712: static ULONG EgCbRead(EG_HW *hw, ULONG reg)
+  F  717: static ULONG EgPm4Parity(ULONG v)
+  F  723: static ULONG EgPkt7(ULONG opcode, ULONG count)
+  F  729: static ULONG EgPkt4(ULONG reg, ULONG count)
+  F  735: static VOID EgRingPut(EG_HW *hw, ULONG value)
+  F  762: static VOID EgUnmapPfns(PVOID va, PMDL mdl)
+  F  780: static BOOLEAN EgReadTableEntries(ULONG64 tablePa, ULONG index, ULONG count, ULONG64 *out)
+  F  799: static BOOLEAN EgHwReady(EG_HW *hw, BOOLEAN talk)
+  F  823: static BOOLEAN EgHwAttach(EG_HW *hw)
+  F  981: static ULONG EgFbL2Count(VOID)
+  F  985: static BOOLEAN EgFb2Reserved(VOID)
+  F 1015: static VOID EgHwTlbFlush(EG_HW *hw)
+  F 1027: static VOID EgHwMapFb(EG_HW *hw)
+  F 1073: static BOOLEAN EgHwFbOk(EG_HW *hw)
+  F 1089: static VOID EgHwUnmapFb(EG_HW *hw)
+  F 1132: static VOID EgFlipTimerCb(PEX_TIMER Timer, PVOID Context)
+  F 1144: static BOOLEAN EgFlipInit(VOID)
+  F 1200: static BOOLEAN EgFlipPending(VOID)
+  F 1217: static VOID EgFlipWrite(ULONG b)
+  F 1239: static ULONG EgFlipWait(ULONG maxUs)
+  F 1277: static VOID EgFbFront0(VOID)
+  F 1334: static VOID EgDsiResetCmdFifo(volatile UCHAR *dsi)
+  F 1342: static BOOLEAN EgDsiSendBroadcastHsDcs(volatile UCHAR *dsi0, volatile UCHAR *dsi1,
+  F 1430: static VOID EgIntfTryPanel120Hz(ULONG hs1, ULONG vp1)
+  F 1617: static BOOLEAN EgIntfSwitchPanelHz(ULONG targetHz)
+  F 1824: static VOID EgMdssSmmuTlbiCb(VOID)
+  F 1836: static VOID EgSetupMdssSmmuStage1(VOID)
+  F 2079: static VOID EgMdssSmmuEnsureActive(VOID)
+  F 2150: static BOOLEAN EgMdssDirectIsSlotProtected(LONG sl);
+  F 2152: static BOOLEAN EgMdssDirectScanout(ULONG firstPage, ULONG pages)
+  F 2316: static BOOLEAN EgCommitMpoLayersLocked(EG_ADAPTER *a, const EG_MPO_LAYER_STATE *layers, ULONG count);
+  F 2318: static BOOLEAN EgMdssDirectIsSlotProtected(LONG sl)
+  F 2336: static VOID EgMdssDirectClearSuperseded(VOID)
+  F 2346: static VOID EgMdssDirectRecordSuperseded(LONG oldSlot)
+  F 2415: static BOOLEAN EgIsNearVblankDeadline(VOID)
+  F 2427: static ULONG EgReadCtlFlushOr(VOID)
+  F 2439: static ULONG EgReadIntf1FrameSafe(VOID)
+  F 2450: static BOOLEAN EgDpuIsFlipLatched(ULONG flushMask, ULONG flipFrame)
+  F 2467: static VOID EgPromoteArmedPresentIds(EG_ADAPTER *a)
+  F 2496: static VOID EgDirectFlipArmLocked(EG_ADAPTER *ad, ULONG sl, ULONG iova, LONGLONG curPrim,
+  F 2579: static VOID EgMdssDirectReleaseProcess(PEPROCESS proc, ULONGLONG cpuVa);
+  F 2581: static VOID EgDirectFlipThreadProc(PVOID context)
+  F 2788: static VOID EgDirectFlipStart(VOID)
+  F 2811: static VOID EgDirectFlipStop(VOID)
+  F 2844: static VOID EgMdssDirectReleaseProcess(PEPROCESS proc, ULONGLONG cpuVa)
+  F 2955: static NTSTATUS EgMdssDirectFlipUser(EG_ADAPTER *ad, struct elish_escape_direct_flip *q)
+  F 3237: static NTSTATUS EgMdssDirectPinUser(EG_ADAPTER *ad, struct elish_escape_direct_pin *q)
+  F 3468: static VOID EgMdssDirectReleaseSlot(LONG sl, LONG expectPinGen)
+  F 3537: static NTSTATUS EgMdssMpo3CommitUser(EG_ADAPTER *ad, struct elish_escape_mpo3 *q)
+  F 3712: static BOOLEAN EgIntf1Init(VOID)
+  F 3802: static BOOLEAN EgHwWaitIdle(EG_HW *hw, ULONG ms)
+  F 3822: static VOID EgHwSelfTest(EG_HW *hw)
+  F 3941: static VOID EgHwInitSmmuSwitch(EG_HW *hw)
+  F 4067: static VOID EgPerfRead(EG_HW *hw, ULONG64 v[6])
+  F 4077: static VOID EgPerfStart(EG_HW *hw)
+  F 4104: static VOID EgHwState(EG_HW *hw)
+  F 4122: static VOID EgWaitTimerCallback(PEX_TIMER timer, PVOID context)
+  F 4133: static VOID EgLoadSend(EG_HW *hw, ULONG64 pm)
+  F 4157: static VOID EgLoadPreBoost(EG_HW *hw, ULONG64 qpc0)
+  F 4174: static VOID EgLoadReport(EG_HW *hw, ULONG64 qpc0, ULONG64 qpc1)
+  F 4218: static BOOLEAN EgHwRun(EG_HW *hw, const EG_SUBMIT *s)
+  F 4458: static VOID EgDisplayProbe(VOID)
+  F 4519: static VOID EgHwPoll(EG_ADAPTER *a)
+  F 4611: static VOID EgGmuLogShim(PVOID ctx, const CHAR *name, ULONG val)
+  F 4617: static BOOLEAN EgSyncNotify(PVOID context)
+  F 4666: static VOID EgSyncCtx(EG_NOTIFY_CTX *nc)
+  F 4689: static VOID EgSync(EG_ADAPTER *a)
+  F 4699: static VOID EgAdvanceAbortedFenceSync(EG_ADAPTER *a, UINT node, UINT fence)
+  F 4715: static VOID EgAdvanceRenderSeqCompleted(EG_ADAPTER *a)
+  F 4787: static BOOLEAN EgAsciiEqI(const CHAR *a, const CHAR *b)
+  F 4803: static BOOLEAN EgIsCriticalSystemProcess(VOID)
+  F 4822: static VOID EgSaveSvcRegPath(PUNICODE_STRING registry)
+  F 4834: static VOID EgPersistPanelScaling(ULONG stretchFill)
+  F 4859: static BOOLEAN EgWaitRenderSeq(EG_ADAPTER *ad, UINT targetSeq, ULONG timeoutMs)
+  F 4893: static VOID EgNotifyCompleted(EG_ADAPTER *a, UINT node, UINT fence)
+  F 4913: static ULONG EgDropQueueNode(EG_ADAPTER *a, UINT node, const CHAR *why, BOOLEAN log)
+  F 4938: static ULONG EgDropQueue(EG_ADAPTER *a, const CHAR *why, BOOLEAN log)
+  F 4951: static BOOLEAN EgPerformHwReset(EG_ADAPTER *a)
+  F 5009: static VOID EgPerfWindow(EG_ADAPTER *a)
+  F 5145: static BOOLEAN EgHwSeqDone(ULONG curSeq, ULONG targetSeq)
+  F 5153: static int EgHwSubmitAsync(EG_HW *hw, const EG_SUBMIT *s, ULONG *seqOut, ULONG64 *qpcOut)
+  F 5386: static ULONG EgDrainInflightEx(EG_ADAPTER *a, BOOLEAN waitAll, BOOLEAN discard, BOOLEAN waitOne)
+  F 5542: static BOOLEAN EgHasAnyQueuedWork(EG_ADAPTER *a)
+  F 5555: static VOID EgCompleteOnce(EG_ADAPTER *a)
+  F 5865: static VOID EgWorker(PVOID context)
+  F 5892: static VOID EgStopWorker(EG_ADAPTER *a)
+  F 5915: static VOID EgQueueSubmit(EG_ADAPTER *a, const EG_SUBMIT *s)
+  F 5965: static BOOLEAN EgPtePhysical(const DXGK_PTE *p, ULONG64 *pa)
+  F 6024: static ULONG EgReadRefreshHz(PUNICODE_STRING registry)
+  F 6057: static ULONG EgReadDisplayEnable(PUNICODE_STRING registry)
+  F 6087: static ULONG EgReadLogEnable(PUNICODE_STRING registry)
+  F 6115: static ULONG EgReadParamDword(PUNICODE_STRING registry, const WCHAR *paramName, ULONG defaultVal)
+  F 6143: static ULONG EgReadHwPreemptEnable(PUNICODE_STRING registry)
+  F 6150: static BOOLEAN EgSyncVsync(PVOID context)
+  F 6159: static VOID EgLatchMpoPresentIds(EG_ADAPTER *a)
+  F 6251: static VOID EgVsync(EG_ADAPTER *a, LONGLONG address)
+  F 6293: static VOID EgVsyncDp(EG_ADAPTER *a, LONGLONG address)
+  F 6313: static BOOLEAN EgPrimarySnapshot(EG_ADAPTER *a, UINT *seg, LONGLONG *addr, ULONG *pitch,
+  F 6388: static VOID EgRotCopy(EG_ADAPTER *a, ULONG rot, const UCHAR *s0, SIZE_T pitch,
+  F 6464: static BOOLEAN EgApertureToFb(EG_ADAPTER *a, LONGLONG addr, ULONG pitch, ULONG64 size,
+  F 6604: static BOOLEAN EgIsDfpsFreezeActive(VOID)
+  F 6616: static BOOLEAN EgSampleIsAllBlack(const UCHAR *va, ULONG pitch, ULONG width, ULONG rows)
+  F 6635: static BOOLEAN EgDisplayCopy(EG_ADAPTER *a, LONG *seqOut)
+  F 6813: static VOID EgDisplayTimerCallback(PEX_TIMER timer, PVOID context)
+  F 6822: static VOID EgDisplayThread(PVOID context)
+  F 7014: static NTSTATUS EgApplyGammaRamp(EG_ADAPTER *a, const D3DKMDT_GAMMA_RAMP *ramp, BOOLEAN kick)
+  F 7055: static VOID EgCopyWithGammaLut(volatile UCHAR *dstFb, ULONG dstPitch,
+  F 7086: static BOOLEAN EgDpDisplayCopy(EG_ADAPTER *a, LONG *outSeq)
+  F 7155: static VOID EgDisplayStart(EG_ADAPTER *a)
+  F 7198: static VOID EgDisplayStop(EG_ADAPTER *a)
+  F 7211: static VOID EgFillSignalHz(D3DKMDT_VIDEO_SIGNAL_INFO *s, ULONG hz)
+  F 7225: static VOID EgFillSignal(D3DKMDT_VIDEO_SIGNAL_INFO *s)
+  F 7230: static VOID EgFillDpSignal(D3DKMDT_VIDEO_SIGNAL_INFO *s, ULONG w, ULONG h, ULONG hz, ULONG pclkKhz)
+  F 7245: static BOOLEAN EgSourcePinnedEx(const DXGK_VIDPN_INTERFACE *vi, D3DKMDT_HVIDPN vidpn,
+  F 7269: static BOOLEAN EgSourcePinned(const DXGK_VIDPN_INTERFACE *vi, D3DKMDT_HVIDPN vidpn,
+  F 7275: static BOOLEAN EgTargetPinned(const DXGK_VIDPN_INTERFACE *vi, D3DKMDT_HVIDPN vidpn,
+  F 7296: static NTSTATUS EgAssignSourceMode(const DXGK_VIDPN_INTERFACE *vi, D3DKMDT_HVIDPN vidpn,
+  F 7401: static NTSTATUS EgAssignTargetMode(const DXGK_VIDPN_INTERFACE *vi, D3DKMDT_HVIDPN vidpn,
+  F 8280: static BOOLEAN EgWideContainsAsciiI(const WCHAR *hay, ULONG hayLen, const CHAR *needle)
+  F 8311: static VOID EgMigrateLegacyUmdRegistry(PDEVICE_OBJECT pdo)
+  F 8380: static VOID EgExtIrqNotifyCallback(PVOID Context, PVOID Arg1, PVOID Arg2)
+  F 8393: static VOID EgExtIrqCtrlCallback(PVOID Context, PVOID Arg1, PVOID Arg2)
+  F 8404: static VOID EgIrqBridgeDisarm(EG_ADAPTER *a)
+  F 8418: static VOID EgDpHpdCallback(PVOID ctx, BOOLEAN connected)
+  F 8436: static NTSTATUS EgConsoleDisplayCb(LPCGUID SettingGuid, PVOID Value, ULONG ValueLength, PVOID Context);
+  F 8925: static VOID EgStopLogThread(VOID)
+  F 8946: static VOID EgDriverUnload(PDRIVER_OBJECT driver)
+  F 8966: static VOID EgCountLoad(PUNICODE_STRING registry)
+  F 9025: static BOOLEAN EgBlSendIoctl(ULONG ioctl, PVOID inBuf, ULONG inLen, PVOID outBuf, ULONG outLen)
+  F 9048: static VOID EgBlSetPower(ULONG on)
+  F 9063: static NTSTATUS EgConsoleDisplayCb(LPCGUID SettingGuid, PVOID Value, ULONG ValueLength, PVOID Context)
+  F 9094: static VOID EgBlSyncInitialPct(VOID)
+  F 9254: static VOID EgCopyOut(const DXGKARG_QUERYADAPTERINFO *q, const VOID *src, SIZE_T size)
+  F 9265: static NTSTATUS EgQueryAdapterInfoInner(HANDLE hAdapter, const DXGKARG_QUERYADAPTERINFO *q)
+  F 9865: static VOID EgReleaseAllocation(EG_ALLOCATION *al)
+  F10782: static NTSTATUS EgScanPos(EG_ADAPTER *ad, struct elish_escape_scanpos *q)
+  F10813: static BOOLEAN EgIsScanoutAddrBusy(ULONGLONG iova)
+  F10829: static BOOLEAN EgHandleSyncobjArrayEscape(struct topazgpu_escape *esc)
+  F11807: static BOOLEAN EgMapMpoPlaneAperture(ULONG planeSlot, LONGLONG segAddr, ULONG64 sizeBytes, ULONG *iovaOut)
+  F11836: static BOOLEAN EgCommitMpoLayersLocked(EG_ADAPTER *a, const EG_MPO_LAYER_STATE *layers, ULONG count)
+  F12325: NTSTATUS DriverEntry(PDRIVER_OBJECT driver, PUNICODE_STRING registry)
+=== ESCAPE COMPARE ===
+--- A740_ESC ---
+/*
+ * Escape protocol between Mesa Freedreno/Turnip WDDM UMD and Adreno 740 KMD.
+ * Wire-compatible with the Mesa Freedreno WDDM escape ABI.
+ */
+#ifndef ADRENO740_ESCAPE_H
+#define ADRENO740_ESCAPE_H
+
+#define TOPAZGPU_ESC_MAGIC    0x55504754u /* 'TGPU' */
+#define TOPAZGPU_ESC_MAX_DATA 1024
+
+#define TOPAZGPU_NR_GEM_CLOSE               0x09
+#define TOPAZGPU_NR_GEM_FLINK               0x0a
+#define TOPAZGPU_NR_GEM_OPEN                0x0b
+#define TOPAZGPU_NR_GET_CAP                 0x0c
+#define TOPAZGPU_NR_SYNCOBJ_CREATE          0xbf
+#define TOPAZGPU_NR_SYNCOBJ_DESTROY         0xc0
+#define TOPAZGPU_NR_SYNCOBJ_HANDLE_TO_FD    0xc1
+#define TOPAZGPU_NR_SYNCOBJ_FD_TO_HANDLE    0xc2
+#define TOPAZGPU_NR_SYNCOBJ_WAIT            0xc3
+#define TOPAZGPU_NR_SYNCOBJ_RESET           0xc4
+#define TOPAZGPU_NR_SYNCOBJ_SIGNAL          0xc5
+#define TOPAZGPU_NR_SYNCOBJ_TIMELINE_WAIT   0xca
+#define TOPAZGPU_NR_SYNCOBJ_QUERY           0xcb
+#define TOPAZGPU_NR_SYNCOBJ_TRANSFER        0xcc
+#define TOPAZGPU_NR_SYNCOBJ_TIMELINE_SIGNAL 0xcd
+#define TOPAZGPU_NR_VERSION                 0x1000
+#define TOPAZGPU_NR_MMAP                    0x1001
+#define TOPAZGPU_NR_MUNMAP                  0x1002
+#define TOPAZGPU_NR_GEM_BY_IOVA             0x1003
+#define TOPAZGPU_NR_SCANOUT_HINT            0x1004
+#define TOPAZGPU_NR_WAIT_SCANOUT_IDLE       0x1005
+#define TOPAZGPU_NR_GET_MEM_STATS           0x1006
+
+#define TOPAZGPU_NR_WAIT_SCANOUT_IDLE_V2    0x1007
+#define TOPAZGPU_NR_PANEL_SCALING           0x1008
+
+#define TOPAZGPU_PANEL_SCALING_GET          0u
+#define TOPAZGPU_PANEL_SCALING_SET          1u
+#define TOPAZGPU_PANEL_SCALING_F_PERSIST    0x1u
+
+struct topazgpu_panel_scaling {
+    unsigned int op;           /* 0=GET, 1=SET */
+    unsigned int stretch_fill; /* 0=aspect-preserving (default), 1=stretch full panel */
+    unsigned int flags;        /* bit 0: persist to registry */
+    unsigned int reserved;
+};
+
+#define TOPAZGPU_SCANOUT_RETIRED            0u
+#define TOPAZGPU_SCANOUT_BUSY               1u
+#define TOPAZGPU_SCANOUT_TIMEOUT            2u
+#define TOPAZGPU_SCANOUT_INVALID_ALLOC      3u
+#define TOPAZGPU_SCANOUT_DEVICE_LOST        4u
+
+#define TOPAZGPU_SCANOUT_F_POLL_ONLY        0x1u
+
+struct topazgpu_wait_scanout_idle_v2 {
+    unsigned int handle;
+    unsigned int timeout_ms;
+    unsigned int flags;
+    unsigned int result;
+    unsigned int reason;
+    unsigned int reserved;
+    unsigned long long present_serial;
+};
+
+struct topazgpu_wait_scanout_idle {
+    unsigned handle;
+    unsigned timeout_ms;
+};
+
+struct topazgpu_mem_stats {
+    unsigned long long bo_bytes;
+    unsigned long long dontneed_bytes;
+    unsigned long long max_bo_bytes;
+    unsigned int bo_count;
+    unsigned int reserved;
+};
+
+struct topazgpu_version {
+    int major, minor, patch;
+    char name[16];
+};
+
+struct topazgpu_mmap {
+    unsigned long long offset;
+    unsigned long long size;
+    unsigned long long addr;
+};
+
+struct topazgpu_gem_by_iova {
+    unsigned long long iova;
+    unsigned handle;
+    unsigned offset;
+};
+
+struct topazgpu_escape {
+    unsigned magic;
+    unsigned nr;
+    unsigned size;
+    int ret;
+    unsigned char data[TOPAZGPU_ESC_MAX_DATA];
+};
+
+#define TOPAZGPU_ALLOC_MAGIC         0x41475054u /* 'TPGA' */
+#define TOPAZGPU_ALLOC_UMD           0
+#define TOPAZGPU_ALLOC_SHAREDPRIMARY 1
+#define TOPAZGPU_ALLOC_SHADOW        2
+#define TOPAZGPU_ALLOC_STAGING       3
+#define TOPAZGPU_ALLOC_GDI           4
+#define TOPAZGPU_ALLOC_SYSMEM        5
+#define TOPAZGPU_ALLOC_VIDMM_BO      6
+#define TOPAZGPU_ALLOC_F_PRIMARY     0x1
+#define TOPAZGPU_ALLOC_F_D3D12       0x2
+#define TOPAZGPU_ALLOC_F_PRESENT     0x4
+#define TOPAZGPU_ALLOC_F_VIDMM_BO    0x8
+#define TOPAZGPU_GEM_F_VIDMM_SHELL   0x40000000u
+/* Primary display-mode rotation (D3DDDI_ROTATION 1..4) carried in unused flags bits [10:8]
+ * and DXGI_DDI_PRIMARY_NONPREROTATED in bit 11, preserving the 64-byte topazgpu_alloc ABI. */
+#define TOPAZGPU_ALLOC_ROT_SHIFT     8u
+#define TOPAZGPU_ALLOC_ROT_MASK      (7u << TOPAZGPU_ALLOC_ROT_SHIFT)
+#define TOPAZGPU_ALLOC_NONPREROT     (1u << 11)
+
+struct topazgpu_alloc {
+    unsigned magic;
+    unsigned kind;
+    unsigned width, height, pitch;
+    unsigned format;
+    unsigned bo;
+    unsigned bo_offset;
+    unsigned size;
+    unsigned vidpn;
+    unsigned flags;
+    unsigned reserved[5];
+};
+
+#endif
+--- DBY_ESC ---
+/*
+ * Escape protocol between Mesa Freedreno/Turnip WDDM UMD and Adreno 740 KMD.
+ * Wire-compatible with the Mesa Freedreno WDDM escape ABI.
+ */
+#ifndef ADRENO740_ESCAPE_H
+#define ADRENO740_ESCAPE_H
+
+#define TOPAZGPU_ESC_MAGIC    0x55504754u /* 'TGPU' */
+#define TOPAZGPU_ESC_MAX_DATA 1024
+
+#define TOPAZGPU_NR_GEM_CLOSE               0x09
+#define TOPAZGPU_NR_GEM_FLINK               0x0a
+#define TOPAZGPU_NR_GEM_OPEN                0x0b
+#define TOPAZGPU_NR_GET_CAP                 0x0c
+#define TOPAZGPU_NR_SYNCOBJ_CREATE          0xbf
+#define TOPAZGPU_NR_SYNCOBJ_DESTROY         0xc0
+#define TOPAZGPU_NR_SYNCOBJ_HANDLE_TO_FD    0xc1
+#define TOPAZGPU_NR_SYNCOBJ_FD_TO_HANDLE    0xc2
+#define TOPAZGPU_NR_SYNCOBJ_WAIT            0xc3
+#define TOPAZGPU_NR_SYNCOBJ_RESET           0xc4
+#define TOPAZGPU_NR_SYNCOBJ_SIGNAL          0xc5
+#define TOPAZGPU_NR_SYNCOBJ_TIMELINE_WAIT   0xca
+#define TOPAZGPU_NR_SYNCOBJ_QUERY           0xcb
+#define TOPAZGPU_NR_SYNCOBJ_TRANSFER        0xcc
+#define TOPAZGPU_NR_SYNCOBJ_TIMELINE_SIGNAL 0xcd
+#define TOPAZGPU_NR_VERSION                 0x1000
+#define TOPAZGPU_NR_MMAP                    0x1001
+#define TOPAZGPU_NR_MUNMAP                  0x1002
+#define TOPAZGPU_NR_GEM_BY_IOVA             0x1003
+#define TOPAZGPU_NR_SCANOUT_HINT            0x1004
+#define TOPAZGPU_NR_WAIT_SCANOUT_IDLE       0x1005
+#define TOPAZGPU_NR_GET_MEM_STATS           0x1006
+
+#define TOPAZGPU_NR_WAIT_SCANOUT_IDLE_V2    0x1007
+#define TOPAZGPU_NR_PANEL_SCALING           0x1008
+
+#define TOPAZGPU_PANEL_SCALING_GET          0u
+#define TOPAZGPU_PANEL_SCALING_SET          1u
+#define TOPAZGPU_PANEL_SCALING_F_PERSIST    0x1u
+
+struct topazgpu_panel_scaling {
+    unsigned int op;           /* 0=GET, 1=SET */
+    unsigned int stretch_fill; /* 0=aspect-preserving (default), 1=stretch full panel */
+    unsigned int flags;        /* bit 0: persist to registry */
+    unsigned int reserved;
+};
+
+#define TOPAZGPU_SCANOUT_RETIRED            0u
+#define TOPAZGPU_SCANOUT_BUSY               1u
+#define TOPAZGPU_SCANOUT_TIMEOUT            2u
+#define TOPAZGPU_SCANOUT_INVALID_ALLOC      3u
+#define TOPAZGPU_SCANOUT_DEVICE_LOST        4u
+
+#define TOPAZGPU_SCANOUT_F_POLL_ONLY        0x1u
+
+struct topazgpu_wait_scanout_idle_v2 {
+    unsigned int handle;
+    unsigned int timeout_ms;
+    unsigned int flags;
+    unsigned int result;
+    unsigned int reason;
+    unsigned int reserved;
+    unsigned long long present_serial;
+};
+
+struct topazgpu_wait_scanout_idle {
+    unsigned handle;
+    unsigned timeout_ms;
+};
+
+struct topazgpu_mem_stats {
+    unsigned long long bo_bytes;
+    unsigned long long dontneed_bytes;
+    unsigned long long max_bo_bytes;
+    unsigned int bo_count;
+    unsigned int reserved;
+};
+
+struct topazgpu_version {
+    int major, minor, patch;
+    char name[16];
+};
+
+struct topazgpu_mmap {
+    unsigned long long offset;
+    unsigned long long size;
+    unsigned long long addr;
+};
+
+struct topazgpu_gem_by_iova {
+    unsigned long long iova;
+    unsigned handle;
+    unsigned offset;
+};
+
+struct topazgpu_escape {
+    unsigned magic;
+    unsigned nr;
+    unsigned size;
+    int ret;
+    unsigned char data[TOPAZGPU_ESC_MAX_DATA];
+};
+
+#define TOPAZGPU_ALLOC_MAGIC         0x41475054u /* 'TPGA' */
+#define TOPAZGPU_ALLOC_UMD           0
+#define TOPAZGPU_ALLOC_SHAREDPRIMARY 1
+#define TOPAZGPU_ALLOC_SHADOW        2
+#define TOPAZGPU_ALLOC_STAGING       3
+#define TOPAZGPU_ALLOC_GDI           4
+#define TOPAZGPU_ALLOC_SYSMEM        5
+#define TOPAZGPU_ALLOC_VIDMM_BO      6
+#define TOPAZGPU_ALLOC_F_PRIMARY     0x1
+#define TOPAZGPU_ALLOC_F_D3D12       0x2
+#define TOPAZGPU_ALLOC_F_PRESENT     0x4
+#define TOPAZGPU_ALLOC_F_VIDMM_BO    0x8
+#define TOPAZGPU_GEM_F_VIDMM_SHELL   0x40000000u
+/* Primary display-mode rotation (D3DDDI_ROTATION 1..4) carried in unused flags bits [10:8]
+ * and DXGI_DDI_PRIMARY_NONPREROTATED in bit 11, preserving the 64-byte topazgpu_alloc ABI. */
+#define TOPAZGPU_ALLOC_ROT_SHIFT     8u
+#define TOPAZGPU_ALLOC_ROT_MASK      (7u << TOPAZGPU_ALLOC_ROT_SHIFT)
+#define TOPAZGPU_ALLOC_NONPREROT     (1u << 11)
+
+struct topazgpu_alloc {
+    unsigned magic;
+    unsigned kind;
+    unsigned width, height, pitch;
+    unsigned format;
+    unsigned bo;
+    unsigned bo_offset;
+    unsigned size;
+    unsigned vidpn;
+    unsigned flags;
+    unsigned reserved[5];
+};
+
+
+/* DBY-W09 (SM8250 Kona / Adreno 650) Verified Hardware Constants */
+#define DBY_A650_GPU_ID            650u
+#define DBY_A650_CHIP_ID           0x06050002u /* A650 rev2 (elishgpu.c:3316) */
+#define DBY_A650_GMEM_SIZE         0x100000ull /* 1 MiB */
+#define DBY_A650_GMEM_BASE         0x00100000ull /* Linux a650 gmem_base (1 MiB) */
+#define DBY_A650_MAX_FREQ          587000000ull
+#define DBY_A650_HIGHEST_BANK_BIT  16u         /* kona-gpu.dtsi */
+#define DBY_A650_UBWC_SWIZZLE      0x6u        /* UBWC 3.0 (ubwc-mode=4) */
+#define DBY_A650_MACROTILE_MODE    1u
+#define DBY_A650_VA_START          0x40000000ull
+#define DBY_A650_VA_SIZE           0xC0000000ull
+
+#endif

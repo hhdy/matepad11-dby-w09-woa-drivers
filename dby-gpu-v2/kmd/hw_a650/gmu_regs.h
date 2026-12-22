@@ -24,6 +24,7 @@
 #define GMU_CM3_FW_INIT_RESULT      R(0x501Cu)
 #define GMU_CM3_CFG                 R(0x502Du)
 #define GMU_PWR_COL_INTER_FRAME_CTRL R(0x50C0u)
+#define GMU_PWR_COL_PREEMPT_KEEPALIVE R(0x50C4u)
 #define GMU_SPTPRAC_PWR_CLK_STATUS  R(0x50D0u)
 #define GMU_RPMH_CTRL               R(0x50E8u)
 #define GMU_CX_FAL_INTF             R(0x50F0u)
@@ -42,6 +43,7 @@
 #define GMU_AO_HOST_INTERRUPT_MASK  R(0x9306u)
 #define GMU_RSCC_CONTROL_REQ        R(0x9307u)
 #define GMU_RSCC_CONTROL_ACK        R(0x9308u)
+#define GMU_AO_AHB_FENCE_CTRL       R(0x9310u)
 #define GMU_AHB_FENCE_RANGE_0       R(0x9311u)
 
 // RPMH_CTRL bits.
@@ -73,6 +75,7 @@
 #define GMU_CM3_CFG_VALUE           0x4052u     // keep the NMI bit clear
 #define GMU_AHB_FENCE_RANGE_VALUE   ((1u << 31) | (0xAu << 18) | 0xA0u)
 #define GMU_PWR_COL_IFC_ACTIVE      0x09C40400u // idle level ACTIVE: no IFPC, no SPTP
+#define GMU_PWR_COL_IFC_IFPC        0x09C40403u // 0x054D: idle level IFPC + HM power collapse (opt-in)
 #define GMU_PDC_ENABLE_VALUE        0x80000001u
 #define RSCC_PDC_SEQ_START_VALUE    0x4520u
 #define RSCC_PDC_MATCH_LO_VALUE     0x4510u

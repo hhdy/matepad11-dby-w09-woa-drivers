@@ -1,0 +1,2469 @@
+=== A740_SCHED_H (D:\workbuddy\2026-11-25-22-04-11\native_build\dby-gpu-v2\ref\Adreno740-KMD\src\a740_sched.h L1-220) ===
+    1: /*
+    2:  * a740_sched.h - Adreno 740 Multi-Priority Ring Scheduler, Preemption State Machine,
+    3:  * Per-Process 39-bit GpuMmu Virtual Address Isolation & CP_SMMU_TABLE_UPDATE (0x53) PM4 Builder
+    4:  *
+    5:  * Follows Linux mainline drivers/gpu/drm/msm/adreno/a6xx_preempt.c, a6xx_gpu.c
+    6:  * (a6xx_set_pagetable for ADRENO_7XX_GEN1), msm_iommu.c, and Mesa Turnip semantics.
+    7:  * Pure C header/implementation so it is verified offline under ASan+UBSan AND linked
+    8:  * directly into the Windows ARM64 WDDM 2.7 KMD.
+    9:  */
+   10: #pragma once
+   11: 
+   12: #include <stdint.h>
+   13: 
+   14: #define A740_NR_RINGS            4u
+   15: #define A740_MAX_SUBMITQUEUES    1024u
+   16: #define A740_PREEMPT_MAGIC       0xAE399D6Eu /* Exact Linux A6XX_PREEMPT_RECORD_MAGIC */
+   17: #define A740_PREEMPT_RECORD_SIZE (4192u * 1024u) /* Exact Linux a7xx_catalog.c A740 (0x43050a01) */
+   18: #define A740_PREEMPT_SMMU_SIZE   4096u
+   19: #define A740_SMMU_INFO_MAGIC     0x241350D5u /* Exact Linux GEN7_CP_SMMU_INFO_MAGIC */
+   20: #define A740_RB_CNTL_DEFAULT     0x0000020Cu /* 32 KiB ring (8192 dwords), RPTR_WR_EN=1, BUFSZ=12 */
+   21: 
+   22: /* Per-call ring pressure budget, sampled only on a failed space probe.
+   23:  * Other submitters can now advance the ring between probes. A starved
+   24:  * caller times out, but only an unchanged ring warrants GPU recovery. */
+   25: typedef struct {
+   26:     uint64_t deadline;
+   27:     uint32_t submitted, rptr, tag;
+   28: } A740_RING_WAIT;
+   29: 
+   30: enum { A740_RING_RETRY, A740_RING_TIMEOUT, A740_RING_STALLED };
+   31: 
+   32: static inline int A740RingFull(A740_RING_WAIT *w, uint64_t now100ns,
+   33:                                uint32_t submitted, uint32_t rptr, uint32_t tag)
+   34: {
+   35:     if (!w->deadline) {
+   36:         w->deadline = now100ns + 20000000ULL;
+   37:         w->submitted = submitted;
+   38:         w->rptr = rptr;
+   39:         w->tag = tag;
+   40:     }
+   41:     if (now100ns < w->deadline) return A740_RING_RETRY;
+   42:     return w->submitted == submitted && w->rptr == rptr && w->tag == tag
+   43:          ? A740_RING_STALLED : A740_RING_TIMEOUT;
+   44: }
+   45: 
+   46: /* Adreno 740 KGSL-SMMU 39-bit IAS / 36-bit OAS / 4 KiB 3-level ARMv8 page tables */
+   47: #define A740_VA_BITS             39u
+   48: #define A740_OAS_BITS            36u
+   49: #define A740_PT_LEVELS           3u
+   50: #define A740_PT_ENTRIES          512u
+   51: #define A740_PT_PAGE_SIZE        4096ULL
+   52: #define A740_PT_PAGE_MASK        (A740_PT_PAGE_SIZE - 1ULL)
+   53: #define A740_VA_LIMIT            (1ULL << A740_VA_BITS)  /* 512 GiB per-process VA */
+   54: #define A740_PA_LIMIT            (1ULL << A740_OAS_BITS) /* 64 GiB SM8550 SMMU OAS */
+   55: 
+   56: /* ASID space: 0=invalid/global, 1=kernel CB0, 2=GMU CB2, 16..255=primary pool, 256..1279=extended pool */
+   57: #define A740_ASID_KERNEL_CB0     1u
+   58: #define A740_ASID_GMU_CB2        2u
+   59: #define A740_ASID_MIN            16u
+   60: #define A740_ASID_MAX            255u
+   61: #define A740_ASID_SLOTS          (A740_ASID_MAX - A740_ASID_MIN + 1u)
+   62: #define A740_ASID_TABLE_SIZE     1280u /* Covers primary (0..255) + extended (256..1279) without aliasing */
+   63: 
+   64: /* ARMv8 64-bit SMMU descriptor bits (matching hw.c CB0 MAIR0=0xF404FF44 / TCR=39-bit 4KB) */
+   65: #define A740_PTE_VALID_TABLE     0x0000000000000003ULL /* L1/L2 table descriptor */
+   66: #define A740_PTE_ATTR_RW_WB      0x0060000000000F47ULL /* L3 leaf: RW+NX WBWA ISH (MAIR1=0xFF) */
+   67: #define A740_PTE_ATTR_RO_WB      0x0060000000000FC7ULL /* L3 leaf: RO+NX WBWA ISH (MAIR1=0xFF) */
+   68: #define A740_PTE_ATTR_RW_NC      0x0060000000000E43ULL /* L3 leaf: RW+NX NC OSH (MAIR0=0x44) */
+   69: #define A740_PTE_ATTR_RO_NC      0x0060000000000EC3ULL /* L3 leaf: RO+NX NC OSH (MAIR0=0x44) */
+   70: #define A740_PTE_UXN_PXN_MASK    0x0060000000000000ULL /* UXN (bit 54) | PXN (bit 53) */
+   71: #define A740_PTE_PA_MASK         0x0000FFFFFFFFF000ULL /* [47:12] physical page address */
+   72: 
+   73: /* Per-process VM range flags */
+   74: #define A740_VM_FLAG_READONLY    (1u << 0)
+   75: #define A740_VM_FLAG_NOEXECUTE   (1u << 1)
+   76: #define A740_VM_FLAG_COHERENT    (1u << 2)
+   77: #define A740_VM_FLAG_ZERO        (1u << 3)
+   78: #define A740_VM_MAX_RANGES       128u
+   79: 
+   80: /* Mainline Linux adreno_pm4.xml A7xx PM4 opcodes & fields for CP_SMMU_TABLE_UPDATE */
+   81: #define A740_CP_WAIT_FOR_ME              0x13u
+   82: #define A740_CP_WAIT_TIMESTAMP           0x14u
+   83: #define A740_CP_THREAD_CONTROL           0x17u
+   84: #define A740_CP_RESET_CONTEXT_STATE      0x1Fu
+   85: #define A740_CP_REG_RMW                  0x21u
+   86: #define A740_CP_WAIT_FOR_IDLE            0x26u
+   87: #define A740_CP_WAIT_REG_MEM             0x3Cu
+   88: #define A740_CP_MEM_WRITE                0x3Du
+   89: #define A740_CP_EVENT_WRITE              0x46u
+   90: #define A740_CP_SMMU_TABLE_UPDATE        0x53u
+   91: #define A740_CP_SET_AMBLE                0x55u
+   92: #define A740_CP_SET_PSEUDO_REG           0x56u
+   93: #define A740_CP_CONTEXT_SWITCH_YIELD     0x6Bu
+   94: 
+   95: /* CP_SET_PSEUDO_REG register IDs (exact adreno_pm4.xml) */
+   96: #define A740_PSEUDO_SMMU_INFO            0u
+   97: #define A740_PSEUDO_NON_SECURE_SAVE_ADDR 1u
+   98: #define A740_PSEUDO_SECURE_SAVE_ADDR     2u
+   99: #define A740_PSEUDO_NON_PRIV_SAVE_ADDR   3u
+  100: #define A740_PSEUDO_COUNTER              4u
+  101: 
+  102: /* CP_SET_AMBLE type field (exact adreno_pm4.xml: [21:20]) */
+  103: #define A740_AMBLE_TYPE_KMD              (3u << 20)
+  104: 
+  105: /* GMU Preemption keepalive (exact a6xx_gmu.xml) */
+  106: #define REG_A6XX_GMU_PWR_COL_PREEMPT_KEEPALIVE 0x1F8C4u
+  107: 
+  108: /* RBBM_INT_0_MASK bits (exact a6xx.xml) */
+  109: #define A740_RBBM_INT_CP_SW              (1u << 8)
+  110: 
+  111: #define A740_CP_THREAD_BR                1u
+  112: #define A740_CP_THREAD_BV                2u
+  113: #define A740_CP_THREAD_BOTH              3u
+  114: #define A740_CP_THREAD_SYNC              0x80000000u
+  115: 
+  116: #define A740_CP_RESET_CTX_ALL            0x0Fu /* CLEAR_ON_CHIP_TS|RESOURCE_TABLE|BV_BR_CNT|GLOBAL_LOCAL_TS */
+  117: #define A740_EVENT_LRZ_FLUSH_INVALIDATE  0x26u /* LRZ_FLUSH_INVALIDATE / LRZ_CACHE_FLUSH */
+  118: #define A740_EVENT_CACHE_INVALIDATE      0x31u /* UCHE CACHE_INVALIDATE */
+  119: #define A740_SMMU_SWITCH_MAX_DWORDS      40u
+  120: 
+  121: /* A740 CP Context Switch / Preemption register dword offsets (verified verbatim from mainline a6xx.xml) */
+  122: #define REG_A7XX_CP_CONTEXT_SWITCH_CNTL                          0x08A0u
+  123: #define REG_A7XX_CP_CONTEXT_SWITCH_SMMU_INFO_LO                  0x08A1u
+  124: #define REG_A7XX_CP_CONTEXT_SWITCH_SMMU_INFO_HI                  0x08A2u
+  125: #define REG_A7XX_CP_CONTEXT_SWITCH_PRIV_NON_SECURE_RESTORE_LO    0x08A3u
+  126: #define REG_A7XX_CP_CONTEXT_SWITCH_PRIV_NON_SECURE_RESTORE_HI    0x08A4u
+  127: #define REG_A7XX_CP_CONTEXT_SWITCH_PRIV_SECURE_RESTORE_LO        0x08A5u
+  128: #define REG_A7XX_CP_CONTEXT_SWITCH_PRIV_SECURE_RESTORE_HI        0x08A6u
+  129: #define REG_A7XX_CP_CONTEXT_SWITCH_NON_PRIV_RESTORE_LO           0x08A7u
+  130: #define REG_A7XX_CP_CONTEXT_SWITCH_NON_PRIV_RESTORE_HI           0x08A8u
+  131: #define REG_A7XX_CP_CONTEXT_SWITCH_LEVEL_STATUS                  0x08ABu
+  132: #define REG_A7XX_RB_CONTEXT_SWITCH_GMEM_SAVE_RESTORE_ENABLE      0x8E50u
+  133: #define REG_A7XX_RBBM_PERFCTR_SRAM_INIT_CMD                      0x050Eu
+  134: #define REG_A7XX_RBBM_PERFCTR_SRAM_INIT_STATUS                   0x050Fu
+  135: #define REG_A7XX_UCHE_CLIENT_PF                                  0x0E19u
+  136: 
+  137: /* Mainline ARM SMMUv2 CB0 Split TTBR1 (Kernel) + TTBR0 (Per-Process) constants (arm-smmu-qcom.c) */
+  138: #define A740_TTBR1_BASE             0x0001FF8000000000ULL /* (~0ULL << 39) & GENMASK_ULL(48, 0) */
+  139: #define A740_SMMU_TCR_SPLIT_39B     0xB5193519u           /* TG1=4K,SH1=ISH,RGN1=WBWA,EPD1=0,A1=0,T1SZ=25 | T0=same */
+  140: #define A740_SMMU_TCR_LEGACY_39B    0x80803519u           /* EPD1=1 (TTBR0 only) */
+  141: #define A740_SMMU_TCR2_AARCH64_36B  0x00038011u           /* SEP=UPSTREAM(7), AS=16-bit(1), PASIZE=36-bit(1) */
+  142: 
+  143: /* CP_CONTEXT_SWITCH_CNTL bits (exact a6xx.xml a6xx_cp_context_switch_cntl) */
+  144: #define A7XX_CP_CTX_SW_CNTL_STOP            (1u << 0)
+  145: #define A7XX_CP_CTX_SW_CNTL_STATE_MASK      (3u << 0)
+  146: #define A7XX_CP_CTX_SW_CNTL_LEVEL_RING      (0u << 6)
+  147: #define A7XX_CP_CTX_SW_CNTL_LEVEL_BIN       (1u << 6)
+  148: #define A7XX_CP_CTX_SW_CNTL_LEVEL_DRAW      (2u << 6)
+  149: #define A7XX_CP_CTX_SW_CNTL_USES_GMEM       (1u << 8)
+  150: #define A7XX_CP_CTX_SW_CNTL_SKIP_SAVE_REST  (1u << 9)
+  151: 
+  152: /* GMU IFPC & Power Collapse register byte offsets (relative to PA_GMU_CORE 0x03D6A000) */
+  153: #define A740_GMU_PWR_COL_INTER_FRAME_HYST   0x14330u
+  154: #define A740_GMU_PWR_COL_SPTPRAC_HYST       0x14334u
+  155: #define A740_GMU_IFPC_HYST_1MS_TICKS        0x00004B00u /* ~1.0 ms @ 19.2 MHz XO */
+  156: #define A740_GMU_SPTPRAC_HYST_TICKS         0x00001000u
+  157: 
+  158: /* HFI Feature Control & ACD messages (exact mainline drivers/gpu/drm/msm/adreno/a6xx_hfi.h) */
+  159: #define A740_HFI_H2F_MSG_ACD                7u
+  160: #define A740_HFI_H2F_MSG_FEATURE_CTRL       11u
+  161: #define A740_HFI_FEATURE_IFPC               9u
+  162: #define A740_HFI_FEATURE_ACD                12u
+  163: #define A740_HFI_ACD_PAYLOAD_DWORDS         36u /* version, enable_by_level, stride, num_levels, data[32] */
+  164: 
+  165: /* Responsive 120 Hz DCVS tuning constants (shared between hw.c & host unit tests) */
+  166: #define A740_DEVFREQ_POLL_MS                20u
+  167: #define A740_DCVS_COOLDOWN_POLL_MS          500u
+  168: #define A740_DCVS_WAIT_INFINITE             0xFFFFFFFFu
+  169: #define A740_THERMAL_PASSIVE_POLL_MS        100u
+  170: #define A740_GPU_TRIP0_MC                   85000
+  171: #define A740_GPU_TRIP1_MC                   90000
+  172: #define A740_GPU_TRIP_HYST_MC               2000
+  173: #define A740_GPU_TREND_DEADBAND_MC          500
+  174: #define A740_GPU_TRIP0_MAX_COOL             4u   /* Hold >= 401 MHz floor below 90C hot trip */
+  175: #define A740_GPU_MAX_COOL_STATE             7u   /* Full 220 MHz safety floor at >= 90C hot trip */
+  176: #define A740_INACTIVE_PERIOD_MS             600u
+  177: #define A740_DFSO_UPTHRESHOLD               28ULL
+  178: #define A740_DFSO_DOWNDIFFERENTIAL          10ULL
+  179: #define A740_DCVS_WAKE_BOOST_OPP_IDX        4u   /* OPP4 = 475 MHz floor */
+  180: #define A740_DCVS_WAKE_BOOST_MS             120u /* 120 ms interactive gesture boost */
+  181: 
+  182: /* Exact Linux mainline drivers/gpu/drm/msm hangcheck & cross-ring sync constants */
+  183: #define A740_HANGCHECK_DEFAULT_PERIOD_MS    500u  /* DRM_MSM_HANGCHECK_DEFAULT_PERIOD */
+  184: #define A740_HANGCHECK_PROGRESS_RETRIES     3u    /* DRM_MSM_HANGCHECK_PROGRESS_RETRIES */
+  185: #define A740_CROSS_RING_SYNC_TIMEOUT_MS     2000u /* WDDM TdrDelay / 4x hangcheck_period; non-wedging */
+  186: #define A740_RBBM_INT_0_FAULT_MASK          ((1u << 1) | (1u << 4) | (1u << 9) | (1u << 11) | (1u << 23))
+  187: #define A740_RBBM_STATUS_SHADER_ACTIVE_MASK 0x00E70480u /* TSE|RAS|UCHE|TP|SP|VSC|CCU|RB */
+  188: 
+  189: /* Mainline include/soc/qcom/tcs.h BCM_TCS_CMD bitfields */
+  190: #define A740_BCM_TCS_COMMIT_BIT             (1u << 30)
+  191: #define A740_BCM_TCS_VALID_BIT              (1u << 29)
+  192: #define A740_BCM_TCS_VOTE_MASK              0x3FFFu
+  193: #define A740_BCM_TCS_VOTE_X_SHIFT           14u
+  194: #define A740_SM8550_ACV_PERFMODE_BIT        (1u << 3)
+  195: #define A740_SM8550_ACV_PERFMODE_BW_KBPS    16500000u
+  196: 
+  197: /* Exact Linux mainline struct a6xx_preempt_record (drivers/gpu/drm/msm/adreno/a6xx_gpu.h:199) */
+  198: typedef struct _A740_PREEMPT_RECORD {
+  199:     uint32_t magic;
+  200:     uint32_t info;
+  201:     uint32_t err_no;
+  202:     uint32_t data;
+  203:     uint32_t cntl;
+  204:     uint32_t rptr;
+  205:     uint32_t wptr;
+  206:     uint32_t _pad0;
+  207:     uint64_t rptr_addr;
+  208:     uint64_t rbase;
+  209:     uint64_t counter;
+  210:     uint64_t bv_rptr_addr;
+  211: } A740_PREEMPT_RECORD;
+  212: 
+  213: /* Exact Linux mainline struct a7xx_cp_smmu_info (drivers/gpu/drm/msm/adreno/a6xx_gpu.h:229) */
+  214: typedef struct _A740_CP_SMMU_INFO {
+  215:     uint32_t magic;
+  216:     uint32_t _pad4;
+  217:     uint64_t ttbr0;
+  218:     uint32_t asid;
+  219:     uint32_t context_idr;
+  220:     uint32_t context_bank;
+=== A650_PREEMPT_H (D:\workbuddy\2026-11-25-22-04-11\native_build\dby-gpu-v2\kmd\wddm\a650_preempt.h L1-170) ===
+    1: /*
+    2:  * a650_preempt.h - Adreno 650 (SM8250 Kona) Hardware 4-Ring CP_PREEMPT State Machine
+    3:  *
+    4:  * Follows Linux mainline drivers/gpu/drm/msm/adreno/a6xx_preempt.c & a6xx.xml.h
+    5:  * for Adreno 650 (chip_id 0x06050002).
+    6:  */
+    7: #pragma once
+    8: 
+    9: #include <ntddk.h>
+   10: 
+   11: #define A650_NR_RINGS                       4u
+   12: #define A650_RING_SIZE_BYTES                0x8000u     /* 32 KiB = 8192 dwords */
+   13: #define A650_RING_WORDS                     (A650_RING_SIZE_BYTES / 4u)
+   14: #define A650_RING_PAGES                     (A650_RING_SIZE_BYTES / PAGE_SIZE)
+   15: 
+   16: /* Exact Linux A6XX_PREEMPT_RECORD_MAGIC & A6XX_CP_SMMU_INFO_MAGIC */
+   17: #define A650_PREEMPT_MAGIC                  0xAE399D6Eu
+   18: #define A650_SMMU_INFO_MAGIC                0x241350D5u
+   19: #define A650_RB_CNTL_VALUE                  (0x0000020Cu | (1u << 27)) /* 32K ring, NO_UPDATE */
+   20: #define A650_RB_CNTL_SHADOW                 0x0000020Cu               /* 32K ring, RPTR shadow write */
+   21: 
+   22: /* 1 MiB (256 x 4 KB pages) per ring for Adreno 650 non-secure context save record */
+   23: #define A650_PREEMPT_RECORD_SIZE            (1024u * 1024u)
+   24: #define A650_PREEMPT_RECORD_PAGES           (A650_PREEMPT_RECORD_SIZE / PAGE_SIZE)
+   25: 
+   26: /* Fixed GPU VAs in CB0 Root[0] (0x00000000..0x3FFFFFFF), clear of SQE/Ring0 (0x01000000) and FB (0x30000000) */
+   27: #define A650_VA_RING0                       0x01100000ull
+   28: #define A650_VA_RING1                       0x02000000ull
+   29: #define A650_VA_RING2                       0x02010000ull
+   30: #define A650_VA_RING3                       0x02020000ull
+   31: #define A650_VA_SMMU_INFO_BASE              0x02040000ull /* 4 x 4 KB */
+   32: #define A650_VA_SHADOW_PAGE                 0x02050000ull /* 1 x 4 KB (shadow RPTR + per-ring markers) */
+   33: #define A650_VA_PREEMPT_REC_BASE            0x02200000ull /* 4 x 2 MB stride (each 1 MiB mapped) */
+   34: #define A650_VA_PREEMPT_REC_STRIDE          0x00200000ull
+   35: 
+   36: /* Adreno 650 CP Context Switch / Preemption register dword offsets (a6xx.xml.h) */
+   37: #define REG_A650_CP_RB_BASE                 0x0800u
+   38: #define REG_A650_CP_RB_BASE_HI              0x0801u
+   39: #define REG_A650_CP_RB_CNTL                 0x0802u
+   40: #define REG_A650_CP_RB_RPTR_ADDR_LO         0x0804u
+   41: #define REG_A650_CP_RB_RPTR_ADDR_HI         0x0805u
+   42: #define REG_A650_CP_RB_RPTR                 0x0806u
+   43: #define REG_A650_CP_RB_WPTR                 0x0807u
+   44: #define REG_A650_CP_CONTEXT_SWITCH_CNTL     0x08A0u
+   45: #define REG_A650_CP_CTX_SW_SMMU_INFO_LO     0x08A1u
+   46: #define REG_A650_CP_CTX_SW_SMMU_INFO_HI     0x08A2u
+   47: #define REG_A650_CP_CTX_SW_PRIV_NS_LO       0x08A3u
+   48: #define REG_A650_CP_CTX_SW_PRIV_NS_HI       0x08A4u
+   49: #define REG_A650_CP_CTX_SW_PRIV_SEC_LO      0x08A5u
+   50: #define REG_A650_CP_CTX_SW_PRIV_SEC_HI      0x08A6u
+   51: #define REG_A650_CP_CTX_SW_NON_PRIV_LO      0x08A7u
+   52: #define REG_A650_CP_CTX_SW_NON_PRIV_HI      0x08A8u
+   53: #define REG_A650_CP_CTX_SW_LEVEL_STATUS     0x08ABu
+   54: 
+   55: /* CP_CONTEXT_SWITCH_CNTL bits */
+   56: #define A650_CP_CTX_SW_STOP                 (1u << 0)
+   57: #define A650_CP_CTX_SW_LEVEL_RING           (0u << 6)
+   58: #define A650_CP_CTX_SW_LEVEL_BIN            (1u << 6)
+   59: #define A650_CP_CTX_SW_LEVEL_DRAW           (2u << 6)
+   60: 
+   61: /* PM4 Type-7 CP_SET_PSEUDO_REG (0x56), CP_SET_AMBLE (0x55), CP_CONTEXT_SWITCH_YIELD (0x6B) */
+   62: #define A650_PM4_SET_AMBLE                  0x55u
+   63: #define A650_PM4_SET_PSEUDO_REG             0x56u
+   64: #define A650_PM4_CTX_SWITCH_YIELD           0x6Bu
+   65: #define A650_AMBLE_TYPE_KMD                 (3u << 20)
+   66: #define A650_PSEUDO_SMMU_INFO               0u
+   67: #define A650_PSEUDO_NON_SECURE_SAVE_ADDR    1u
+   68: #define A650_PSEUDO_SECURE_SAVE_ADDR        2u
+   69: #define A650_PSEUDO_NON_PRIV_SAVE_ADDR      3u
+   70: #define A650_PSEUDO_COUNTER                 4u
+   71: 
+   72: #pragma pack(push, 4)
+   73: typedef struct _A650_PREEMPT_RECORD {
+   74:     ULONG   Magic;
+   75:     ULONG   Info;
+   76:     ULONG   ErrNo;
+   77:     ULONG   Data;
+   78:     ULONG   Cntl;
+   79:     ULONG   Rptr;
+   80:     ULONG   Wptr;
+   81:     ULONG   Pad0;
+   82:     ULONG64 RptrAddr;
+   83:     ULONG64 Rbase;
+   84:     ULONG64 Counter;
+   85: } A650_PREEMPT_RECORD;
+   86: 
+   87: typedef struct _A650_CP_SMMU_INFO {
+   88:     ULONG   Magic;
+   89:     ULONG   Pad4;
+   90:     ULONG64 Ttbr0;
+   91:     ULONG   Asid;
+   92:     ULONG   ContextIdr;
+   93: } A650_CP_SMMU_INFO;
+   94: #pragma pack(pop)
+   95: 
+   96: typedef enum _A650_PREEMPT_STATE {
+   97:     A650_PREEMPT_NONE = 0,
+   98:     A650_PREEMPT_TRIGGERED = 1,
+   99:     A650_PREEMPT_COMPLETE = 2,
+  100:     A650_PREEMPT_FAULTED = 3
+  101: } A650_PREEMPT_STATE;
+  102: 
+  103: typedef struct _A650_RING_CTX {
+  104:     ULONG   RingId;
+  105:     ULONG   *RingVa;                /* CPU VA of 32 KiB ringbuffer */
+  106:     ULONG64 RingGpuVa;              /* GPU VA in CB0 Root[0] */
+  107:     ULONG   Wptr;                   /* Current write pointer (dwords) */
+  108:     ULONG   Rptr;                   /* Last observed read pointer */
+  109:     ULONG   PendingCount;
+  110:     ULONG   LastSubmittedFence;
+  111:     ULONG   LastCompletedFence;
+  112:     A650_PREEMPT_RECORD *RecordVa;  /* 1 MiB NonCached save record */
+  113:     ULONG64 RecordGpuVa;
+  114:     A650_CP_SMMU_INFO *SmmuInfoVa;  /* 4 KiB NonCached SMMU info */
+  115:     ULONG64 SmmuInfoGpuVa;
+  116:     ULONG64 ShadowRptrGpuVa;
+  117:     ULONG64 MarkerGpuVa;
+  118: } A650_RING_CTX;
+  119: 
+  120: typedef struct _A650_PREEMPT_SCHED {
+  121:     BOOLEAN         Initialized;
+  122:     BOOLEAN         HwActive;       /* TRUE when all 4 rings + save areas mapped & verified */
+  123:     BOOLEAN         HwDisabled;     /* Set TRUE if a hardware switch ever times out */
+  124:     ULONG           CurRing;
+  125:     ULONG           NextRing;
+  126:     A650_PREEMPT_STATE State;
+  127:     A650_RING_CTX   Rings[A650_NR_RINGS];
+  128:     volatile ULONG  *ShadowVa;      /* 4 KiB page: [0..3] RPTR shadow, [16..19] ring markers */
+  129:     /* Backing kernel allocations for clean teardown */
+  130:     PVOID           RingBufs[A650_NR_RINGS];      /* Rings 1..3 (Ring 0 owned by EgHwAttach) */
+  131:     PVOID           RecordBufs[A650_NR_RINGS];
+  132:     PVOID           SmmuInfoBufs[A650_NR_RINGS];
+  133:     PVOID           L3Tables[6];                  /* 1 for rings/smmu/shadow + 4 for records + 1 spare */
+  134:     ULONG           L3TableCount;
+  135:     /* Telemetry */
+  136:     ULONG           HwSwitches;
+  137:     ULONG           FallbackDrains;
+  138:     ULONG           SwitchTimeouts;
+  139:     ULONG           MaxSwitchUs;
+  140: } A650_PREEMPT_SCHED;
+  141: 
+  142: typedef VOID (*A650_LOG_FN)(const char *msg, ULONG64 val);
+  143: 
+  144: BOOLEAN A650PreemptInit(
+  145:     A650_PREEMPT_SCHED *sched,
+  146:     volatile UCHAR *gpuMmio,
+  147:     volatile UCHAR *smmuMmio,
+  148:     ULONG smmuCbBase,
+  149:     ULONG64 *cb0RootVa,
+  150:     ULONG *ring0Va,
+  151:     ULONG ring0Wptr,
+  152:     ULONG64 curTtbr0,
+  153:     A650_LOG_FN logFn);
+  154: 
+  155: VOID A650PreemptCleanup(A650_PREEMPT_SCHED *sched);
+  156: 
+  157: BOOLEAN A650PreemptSwitchRing(
+  158:     A650_PREEMPT_SCHED *sched,
+  159:     volatile UCHAR *gpuMmio,
+  160:     ULONG targetRing,
+  161:     ULONG64 activeTtbr0,
+  162:     A650_LOG_FN logFn);
+  163: 
+  164: ULONG A650PreemptEmitPseudoReg(
+  165:     ULONG *ringVa,
+  166:     ULONG wptr,
+  167:     ULONG ringWords,
+  168:     ULONG64 smmuInfoGpuVa,
+  169:     ULONG64 preemptRecGpuVa);
+  170: 
+=== A740_SCHED_C_PREEMPT (D:\workbuddy\2026-11-25-22-04-11\native_build\dby-gpu-v2\ref\Adreno740-KMD\src\a740_sched.c L1-120) ===
+    1: /*
+    2:  * a740_sched.c - Adreno 740 Multi-Priority Ring Scheduler, Preemption & DPU1 MPO Validation
+    3:  */
+    4: #include "a740_sched.h"
+    5: 
+    6: uint32_t A740SchedClampPrio(uint32_t prio)
+    7: {
+    8:     return (prio < A740_NR_RINGS) ? prio : (A740_NR_RINGS - 1u);
+    9: }
+   10: 
+   11: void A740SchedInit(A740_SCHED_STATE *s)
+   12: {
+   13:     uint32_t i;
+   14:     if (!s) return;
+   15:     for (i = 0; i < A740_NR_RINGS; i++) {
+   16:         s->rings[i].ring_id = i;
+   17:         s->rings[i].submitted_fence = 0u;
+   18:         s->rings[i].completed_fence = 0u;
+   19:         s->rings[i].pending_count = 0u;
+   20:         s->rings[i].preempt_out_count = 0u;
+   21:         s->rings[i].preempt_in_count = 0u;
+   22:         s->rings[i].submit_total = 0ULL;
+   23:     }
+   24:     s->cur_ring = 0u;
+   25:     s->next_ring = 0u;
+   26:     s->preempt_state = A740_PREEMPT_NONE;
+   27:     s->preempt_total = 0u;
+   28:     s->preempt_faults = 0u;
+   29:     s->active_fstate = 0u;
+   30:     s->ifpc_transitions = 0u;
+   31: }
+   32: 
+   33: void A740PreemptRecordInit(A740_PREEMPT_RECORD *rec,
+   34:                            uint64_t rbase_iova,
+   35:                            uint64_t rptr_iova,
+   36:                            uint64_t bv_rptr_iova,
+   37:                            uint64_t save_data_iova)
+   38: {
+   39:     (void)save_data_iova;
+   40:     if (!rec) return;
+   41:     rec->magic = A740_PREEMPT_MAGIC;
+   42:     rec->info = 0u;
+   43:     rec->err_no = 0u;
+   44:     rec->data = 0u;
+   45:     rec->cntl = A740_RB_CNTL_DEFAULT; /* Exact mainline a6xx_preempt_hw_init: MSM_GPU_RB_CNTL_DEFAULT */
+   46:     rec->rptr = 0u;
+   47:     rec->wptr = 0u;
+   48:     rec->_pad0 = 0u;
+   49:     rec->rptr_addr = rptr_iova;
+   50:     rec->rbase = rbase_iova;
+   51:     rec->counter = 0ULL;
+   52:     rec->bv_rptr_addr = bv_rptr_iova;
+   53: }
+   54: 
+   55: void A740PreemptSmmuInfoInit(A740_CP_SMMU_INFO *info,
+   56:                              uint64_t ttbr0_pa,
+   57:                              uint32_t context_idr)
+   58: {
+   59:     if (!info) return;
+   60:     info->magic = A740_SMMU_INFO_MAGIC;
+   61:     info->_pad4 = 0u;
+   62:     info->ttbr0 = ttbr0_pa;
+   63:     info->asid = 0xDECAFBADu;
+   64:     info->context_idr = context_idr;
+   65:     info->context_bank = 0u;
+   66: }
+   67: 
+   68: /* Exact mainline a6xx_preempt.c: preempt_prepare_postamble() (11 dwords) */
+   69: uint32_t A740BuildPreemptPostamble(uint32_t *out_dw, uint32_t cap_dw)
+   70: {
+   71:     uint32_t n = 0u;
+   72:     if (!out_dw || cap_dw < 11u) return 0u;
+   73:     out_dw[n++] = A740Pm4Type7(A740_CP_REG_RMW, 3u);
+   74:     out_dw[n++] = REG_A7XX_RBBM_PERFCTR_SRAM_INIT_CMD;
+   75:     out_dw[n++] = 0u;
+   76:     out_dw[n++] = 1u;
+   77:     out_dw[n++] = A740Pm4Type7(A740_CP_WAIT_REG_MEM, 6u);
+   78:     out_dw[n++] = 0x3u; /* WRITE_EQ, register poll */
+   79:     out_dw[n++] = REG_A7XX_RBBM_PERFCTR_SRAM_INIT_STATUS;
+   80:     out_dw[n++] = 0u;
+   81:     out_dw[n++] = 1u;
+   82:     out_dw[n++] = 1u;
+   83:     out_dw[n++] = 0u;
+   84:     return n;
+   85: }
+   86: 
+   87: /* Exact mainline a6xx_gpu.c: a6xx_emit_set_pseudo_reg() (17 dwords) */
+   88: uint32_t A740EmitSetPseudoReg(uint32_t *out_dw,
+   89:                               uint32_t cap_dw,
+   90:                               uint64_t preempt_rec_iova,
+   91:                               uint64_t postamble_iova,
+   92:                               uint32_t postamble_dwords)
+   93: {
+   94:     uint32_t n = 0u;
+   95:     if (!out_dw || cap_dw < 17u) return 0u;
+   96:     out_dw[n++] = A740Pm4Type7(A740_CP_SET_PSEUDO_REG, 12u);
+   97:     out_dw[n++] = A740_PSEUDO_SMMU_INFO;
+   98:     out_dw[n++] = 0u;
+   99:     out_dw[n++] = 0u;
+  100:     out_dw[n++] = A740_PSEUDO_NON_SECURE_SAVE_ADDR;
+  101:     out_dw[n++] = (uint32_t)preempt_rec_iova;
+  102:     out_dw[n++] = (uint32_t)(preempt_rec_iova >> 32);
+  103:     out_dw[n++] = A740_PSEUDO_NON_PRIV_SAVE_ADDR;
+  104:     out_dw[n++] = 0u;
+  105:     out_dw[n++] = 0u;
+  106:     out_dw[n++] = A740_PSEUDO_COUNTER;
+  107:     out_dw[n++] = 0u;
+  108:     out_dw[n++] = 0u;
+  109: 
+  110:     out_dw[n++] = A740Pm4Type7(A740_CP_SET_AMBLE, 3u);
+  111:     out_dw[n++] = (uint32_t)postamble_iova;
+  112:     out_dw[n++] = (uint32_t)(postamble_iova >> 32);
+  113:     out_dw[n++] = (postamble_dwords & 0xFFFFFu) | A740_AMBLE_TYPE_KMD;
+  114:     return n;
+  115: }
+  116: 
+  117: void A740SchedOnSubmit(A740_SCHED_STATE *s, uint32_t prio, uint32_t fence)
+  118: {
+  119:     uint32_t r;
+  120:     if (!s) return;
+=== A740_SCHED_C_SMMU (D:\workbuddy\2026-11-25-22-04-11\native_build\dby-gpu-v2\ref\Adreno740-KMD\src\a740_sched.c L320-515) ===
+  320: 
+  321: void A740IfpcFStateToOpp(uint32_t fstate, uint32_t *out_gpu_lvl, uint32_t *out_bw_lvl, uint64_t *out_freq_hz)
+  322: {
+  323:     uint32_t gl = 9u, bl = 9u;
+  324:     uint64_t hz = 680000000ULL;
+  325: 
+  326:     if (fstate == 1u) {
+  327:         /* F1: IFPC Light Idle (401 MHz OPP5, BW level 3) */
+  328:         gl = 5u; bl = 3u; hz = 401000000ULL;
+  329:     } else if (fstate >= 2u) {
+  330:         /* F2: Deep Idle / GX Power Collapse (124.8 MHz OPP1, BW level 1) */
+  331:         gl = 1u; bl = 1u; hz = 124800000ULL;
+  332:     }
+  333:     if (out_gpu_lvl) *out_gpu_lvl = gl;
+  334:     if (out_bw_lvl)  *out_bw_lvl  = bl;
+  335:     if (out_freq_hz) *out_freq_hz = hz;
+  336: }
+  337: 
+  338: /* D3DDDIFORMAT numeric constants (from d3dukmdt.h) so this stays host-testable */
+  339: #define A740_D3DFMT_A8R8G8B8   21u
+  340: #define A740_D3DFMT_X8R8G8B8   22u
+  341: #define A740_D3DFMT_A8B8G8R8   32u
+  342: #define A740_D3DFMT_X8B8G8R8   33u
+  343: #define A740_D3DFMT_A2B10G10R10 31u
+  344: #define A740_D3DFMT_NV12       0x3231564Eu /* MAKEFOURCC('N','V','1','2') */
+  345: 
+  346: int A740DpuValidateMpoPlane(int32_t src_w, int32_t src_h,
+  347:                             int32_t dst_w, int32_t dst_h,
+  348:                             uint32_t rotation,
+  349:                             uint32_t d3d_format)
+  350: {
+  351:     if (src_w <= 0 || src_h <= 0 || dst_w <= 0 || dst_h <= 0) {
+  352:         return 0;
+  353:     }
+  354:     /* SM8550 DPU 9.0 max SSPP fetch width (dual-SSPP supports up to 8192) */
+  355:     if (src_w > 8192 || src_h > 8192 || dst_w > 8192 || dst_h > 8192) {
+  356:         return 0;
+  357:     }
+  358:     /* Only identity rotation (1 == D3DDDI_ROTATION_IDENTITY) on direct scanout pipes */
+  359:     if (rotation != 1u) {
+  360:         return 0;
+  361:     }
+  362:     /* QSEED4 scaling range: max 8x upscale, max 4x downscale (0.25x shrink) */
+  363:     if ((int64_t)dst_w > (int64_t)src_w * 8 || (int64_t)dst_h > (int64_t)src_h * 8) {
+  364:         return 0;
+  365:     }
+  366:     if ((int64_t)dst_w * 4 < (int64_t)src_w || (int64_t)dst_h * 4 < (int64_t)src_h) {
+  367:         return 0;
+  368:     }
+  369:     switch (d3d_format) {
+  370:     case 0u: /* unknown/default X8R8G8B8 */
+  371:     case A740_D3DFMT_A8R8G8B8:
+  372:     case A740_D3DFMT_X8R8G8B8:
+  373:     case A740_D3DFMT_A8B8G8R8:
+  374:     case A740_D3DFMT_X8B8G8R8:
+  375:     case A740_D3DFMT_A2B10G10R10:
+  376:     case A740_D3DFMT_NV12:
+  377:         return 1;
+  378:     default:
+  379:         return 0;
+  380:     }
+  381: }
+  382: 
+  383: /* ===== P4: Per-Process GpuMmu Virtual Address Isolation & CP_SMMU_TABLE_UPDATE ===== */
+  384: 
+  385: uint32_t A740Pm4Parity(uint32_t v)
+  386: {
+  387:     uint32_t x = v ^ (v >> 4) ^ (v >> 8) ^ (v >> 12) ^
+  388:                  (v >> 16) ^ (v >> 20) ^ (v >> 24) ^ (v >> 28);
+  389:     return (0x9669u >> (x & 0xFu)) & 1u;
+  390: }
+  391: 
+  392: uint32_t A740Pm4Type7(uint32_t opcode, uint32_t count)
+  393: {
+  394:     uint32_t op = opcode & 0x7Fu;
+  395:     uint32_t cnt = count & 0x7FFFu;
+  396:     return 0x70000000u | cnt | (A740Pm4Parity(cnt) << 15) |
+  397:            (op << 16) | (A740Pm4Parity(op) << 23);
+  398: }
+  399: 
+  400: uint64_t A740BuildArm64Pte(uint64_t phys_addr,
+  401:                            uint32_t wddm_level,
+  402:                            int valid,
+  403:                            int zero_pte,
+  404:                            int read_only,
+  405:                            int no_execute,
+  406:                            int cache_coherent)
+  407: {
+  408:     uint64_t attr;
+  409: 
+  410:     if (!valid || zero_pte) {
+  411:         return 0ULL;
+  412:     }
+  413:     if ((phys_addr & A740_PT_PAGE_MASK) != 0ULL || phys_addr >= A740_PA_LIMIT) {
+  414:         return 0ULL;
+  415:     }
+  416:     if (wddm_level > 0u) {
+  417:         /* WDDM level 1 (L2) or level 2 (L1 root): ARMv8 next-level table descriptor */
+  418:         return (phys_addr & A740_PTE_PA_MASK) | A740_PTE_VALID_TABLE;
+  419:     }
+  420:     /* WDDM level 0 (ARMv8 L3 leaf 4 KiB page descriptor) */
+  421:     if (cache_coherent) {
+  422:         attr = read_only ? A740_PTE_ATTR_RO_WB : A740_PTE_ATTR_RW_WB;
+  423:     } else {
+  424:         attr = read_only ? A740_PTE_ATTR_RO_NC : A740_PTE_ATTR_RW_NC;
+  425:     }
+  426:     if (!no_execute) {
+  427:         attr &= ~A740_PTE_UXN_PXN_MASK;
+  428:     }
+  429:     return (phys_addr & A740_PTE_PA_MASK) | attr;
+  430: }
+  431: 
+  432: uint32_t A740EmitSmmuTableUpdate(uint32_t *out_dw,
+  433:                                  uint32_t cap_dw,
+  434:                                  uint64_t ttbr0_pa,
+  435:                                  uint16_t asid,
+  436:                                  uint32_t context_bank,
+  437:                                  uint64_t fence_va,
+  438:                                  uint32_t prev_seqno,
+  439:                                  uint64_t memptr_ttbr0_va,
+  440:                                  uint32_t ctx_seqno)
+  441: {
+  442:     uint32_t need = 22u;
+  443:     uint32_t n = 0u;
+  444:     uint32_t ttbr_lo, ttbr_hi;
+  445: 
+  446:     if (!out_dw || ttbr0_pa == 0ULL ||
+  447:         (ttbr0_pa & A740_PT_PAGE_MASK) != 0ULL ||
+  448:         ttbr0_pa >= A740_PA_LIMIT) {
+  449:         return 0u;
+  450:     }
+  451:     if (fence_va != 0ULL) {
+  452:         need += 5u;
+  453:     }
+  454:     if (memptr_ttbr0_va != 0ULL) {
+  455:         need += 6u;
+  456:     }
+  457:     if (cap_dw < need) {
+  458:         return 0u;
+  459:     }
+  460: 
+  461:     ttbr_lo = (uint32_t)(ttbr0_pa & 0xFFFFFFFFULL);
+  462:     ttbr_hi = (uint32_t)((ttbr0_pa >> 32) & 0xFFFFULL);
+  463: 
+  464:     /* Mainline a6xx_set_pagetable() for ADRENO_7XX_GEN1 (Adreno 740) */
+  465:     if (fence_va != 0ULL) {
+  466:         out_dw[n++] = A740Pm4Type7(A740_CP_WAIT_TIMESTAMP, 4u);
+  467:         out_dw[n++] = 0u;
+  468:         out_dw[n++] = (uint32_t)(fence_va & 0xFFFFFFFFULL);
+  469:         out_dw[n++] = (uint32_t)(fence_va >> 32);
+  470:         out_dw[n++] = prev_seqno;
+  471:     }
+  472: 
+  473:     out_dw[n++] = A740Pm4Type7(A740_CP_THREAD_CONTROL, 1u);
+  474:     out_dw[n++] = A740_CP_THREAD_SYNC | A740_CP_THREAD_BOTH;
+  475: 
+  476:     out_dw[n++] = A740Pm4Type7(A740_CP_RESET_CONTEXT_STATE, 1u);
+  477:     out_dw[n++] = A740_CP_RESET_CTX_ALL;
+  478: 
+  479:     out_dw[n++] = A740Pm4Type7(A740_CP_THREAD_CONTROL, 1u);
+  480:     out_dw[n++] = A740_CP_THREAD_SYNC | A740_CP_THREAD_BOTH;
+  481: 
+  482:     out_dw[n++] = A740Pm4Type7(A740_CP_EVENT_WRITE, 1u);
+  483:     out_dw[n++] = A740_EVENT_LRZ_FLUSH_INVALIDATE;
+  484: 
+  485:     out_dw[n++] = A740Pm4Type7(A740_CP_THREAD_CONTROL, 1u);
+  486:     out_dw[n++] = A740_CP_THREAD_SYNC | A740_CP_THREAD_BR;
+  487: 
+  488:     /* Mainline a6xx_set_pagetable(): drain all in-flight UCHE/GMEM accesses before switching TTBR0 */
+  489:     out_dw[n++] = A740Pm4Type7(A740_CP_WAIT_FOR_IDLE, 0u);
+  490: 
+  491:     /* CP_SMMU_TABLE_UPDATE (0x53): TTBR0_LO, TTBR0_HI[15:0] | ASID[31:16], CONTEXTIDR=0, CB */
+  492:     out_dw[n++] = A740Pm4Type7(A740_CP_SMMU_TABLE_UPDATE, 4u);
+  493:     out_dw[n++] = ttbr_lo;
+  494:     out_dw[n++] = ttbr_hi | (((uint32_t)asid) << 16);
+  495:     out_dw[n++] = 0u;
+  496:     out_dw[n++] = context_bank;
+  497: 
+  498:     if (memptr_ttbr0_va != 0ULL) {
+  499:         out_dw[n++] = A740Pm4Type7(A740_CP_MEM_WRITE, 5u);
+  500:         out_dw[n++] = (uint32_t)(memptr_ttbr0_va & 0xFFFFFFFFULL);
+  501:         out_dw[n++] = (uint32_t)(memptr_ttbr0_va >> 32);
+  502:         out_dw[n++] = ttbr_lo;
+  503:         out_dw[n++] = ttbr_hi | (((uint32_t)asid) << 16);
+  504:         out_dw[n++] = ctx_seqno;
+  505:     }
+  506: 
+  507:     out_dw[n++] = A740Pm4Type7(A740_CP_THREAD_CONTROL, 1u);
+  508:     out_dw[n++] = A740_CP_THREAD_SYNC | A740_CP_THREAD_BR;
+  509: 
+  510:     out_dw[n++] = A740Pm4Type7(A740_CP_EVENT_WRITE, 1u);
+  511:     out_dw[n++] = A740_EVENT_CACHE_INVALIDATE;
+  512: 
+  513:     /* Mainline a6xx_set_pagetable(): barrier ME + PFP/SQE so subsequent IB1/IB2 fetches
+  514:      * can NEVER prefetch through stale UCHE/SMMU lines from the previous ASID! */
+  515:     out_dw[n++] = A740Pm4Type7(A740_CP_WAIT_FOR_IDLE, 0u);
+=== HW_C_CB0_START (D:\workbuddy\2026-11-25-22-04-11\native_build\dby-gpu-v2\ref\Adreno740-KMD\src\hw.c L2860-3070) ===
+ 2860:         }
+ 2861:     }
+ 2862:     UnmapIo(&qtb, SZ_GPU_QTB);
+ 2863:     return matched;
+ 2864: }
+ 2865: 
+ 2866: static BOOLEAN ProgramCb0Locked(BOOLEAN SplitMode)
+ 2867: {
+ 2868:     ULONG tcr = SplitMode ? A740_SMMU_TCR_SPLIT_39B : A740_SMMU_TCR_LEGACY_39B;
+ 2869:     ULONGLONG ttbr0 = g_DefaultAs->L1Pa | ((ULONGLONG)A740_ASID_KERNEL_CB0 << 48);
+ 2870:     ULONGLONG ttbr1 = SplitMode ? (g_Cb0KernL1Pa | ((ULONGLONG)A740_ASID_KERNEL_CB0 << 48))
+ 2871:                                 : ((ULONGLONG)A740_ASID_KERNEL_CB0 << 48);
+ 2872:     /* Mainline arm-smmu-qcom.c: PREFETCH_DEEP (3<<8) | CPRE (1<<1) | CMTLB (1<<0) = 0x303 */
+ 2873:     ULONG actlr = 0x00000303u;
+ 2874: 
+ 2875:     g_PrrHwActive = FALSE;
+ 2876:     if (g_PrrPagePa != 0ULL) {
+ 2877:         W32(g_Smmu, ARM_SMMU_GFX_PRR_CFG_LADDR, (ULONG)(g_PrrPagePa & 0xFFFFFFFFULL));
+ 2878:         W32(g_Smmu, ARM_SMMU_GFX_PRR_CFG_UADDR, (ULONG)(g_PrrPagePa >> 32));
+ 2879:         ULONG prrLo = R32(g_Smmu, ARM_SMMU_GFX_PRR_CFG_LADDR);
+ 2880:         ULONG prrHi = R32(g_Smmu, ARM_SMMU_GFX_PRR_CFG_UADDR);
+ 2881:         if ((((ULONGLONG)prrHi << 32) | prrLo) == g_PrrPagePa) {
+ 2882:             actlr |= ARM_SMMU_CB_ACTLR_PRR;
+ 2883:             g_PrrHwActive = TRUE;
+ 2884:         }
+ 2885:         LogPrint("hw: SMMU PRR page=0x%llx hwActive=%u cfg=%08x:%08x actlr=0x%08x\n",
+ 2886:                  g_PrrPagePa, g_PrrHwActive ? 1u : 0u, prrHi, prrLo, actlr);
+ 2887:     }
+ 2888: 
+ 2889:     W32(g_Smmu, 0x0C00u, 0x00020000u); W32(g_Smmu, 0x0C04u, 0x00020000u);
+ 2890:     W32(g_Smmu, CB0_OFF + 0x000u, 0u);
+ 2891:     W32(g_Smmu, CB0_OFF + 0x004u, actlr);
+ 2892:     W32(g_Smmu, 0x1800u, 1u); W32(g_Smmu, 0x1000u, 0x0001F300u);
+ 2893:     W32(g_Smmu, CB0_OFF + 0x010u, A740_SMMU_TCR2_AARCH64_36B);
+ 2894:     W32(g_Smmu, CB0_OFF + 0x030u, tcr);
+ 2895:     W64(g_Smmu, CB0_OFF + 0x020u, ttbr0);
+ 2896:     W64(g_Smmu, CB0_OFF + 0x028u, ttbr1);
+ 2897:     W32(g_Smmu, CB0_OFF + 0x038u, 0x0000FF44u);
+ 2898:     W32(g_Smmu, CB0_OFF + 0x03Cu, 0u);
+ 2899:     W32(g_Smmu, CB0_OFF + 0x058u, R32(g_Smmu, CB0_OFF + 0x058u) & 0xC00001FEu);
+ 2900:     W32(g_Smmu, CB0_OFF + 0x618u, 0u);
+ 2901:     W32(g_Smmu, CB0_OFF + 0x7F0u, 0xFFFFFFFFu);
+ 2902:     if (!PollBit0Clear(g_Smmu, CB0_OFF + 0x7F4u, 1000u)) return FALSE;
+ 2903:     W32(g_Smmu, CB0_OFF + 0x000u, 0x00001167u);
+ 2904:     W32(g_Smmu, 0x0C00u, 0u); W32(g_Smmu, 0x0800u, 0x80000000u);
+ 2905:     W32(g_Smmu, 0x0C04u, 0u); W32(g_Smmu, 0x0804u, 0x80000001u);
+ 2906:     g_Cb0Active = TRUE;
+ 2907:     g_ActiveTtbr0Pa = g_DefaultAs->L1Pa;
+ 2908:     g_ActiveAsid = A740_ASID_KERNEL_CB0;
+ 2909:     return TRUE;
+ 2910: }
+ 2911: 
+ 2912: static ULONG         g_GicGpuSavedPrio = 0x50u;
+ 2913: static volatile LONG g_GicGpuHealCount = 0;
+ 2914: static VOID HwReadGicSpiState(ULONG IntId, PULONG En, PULONG Pend, PULONG Act);
+ 2915: static VOID HwReadGicSpiDetail(ULONG IntId, PULONG Ctlr, PULONG Grp, PULONG Prio, PULONG Cfg, PULONGLONG Router);
+ 2916: 
+ 2917: static BOOLEAN HwStartLocked(VOID)
+ 2918: {
+ 2919:     PUCHAR fwBuf = NULL;
+ 2920:     ULONG sqeLen = 0, sqePayload;
+ 2921:     BOOLEAN ok = FALSE;
+ 2922:     ULONGLONG ecatsPa = 0ULL;
+ 2923: 
+ 2924:     if (g_HwReady) return TRUE;
+ 2925:     g_CpHalted = FALSE;
+ 2926:     g_Cb0SafeFree = TRUE;
+ 2927:     fwBuf = (PUCHAR)ExAllocatePool2(POOL_FLAG_NON_PAGED, 131072u, A740_POOL_TAG);
+ 2928:     if (fwBuf == NULL) return FALSE;
+ 2929: 
+ 2930:     if (!BootPowerAndGmuLocked(fwBuf)) goto fail;
+ 2931: 
+ 2932:     if (!ReadFwPair(L"\\??\\C:\\Windows\\System32\\drivers\\adreno740\\a740_sqe.fw",
+ 2933:                     L"\\??\\C:\\Users\\Public\\a740_sqe.fw",
+ 2934:                     fwBuf, 131072u, &sqeLen) || sqeLen < 8u || (sqeLen - 4u) > 0x13000u) {
+ 2935:         LogPrint("hw: missing/invalid a740_sqe.fw\n");
+ 2936:         goto fail;
+ 2937:     }
+ 2938:     sqePayload = sqeLen - 4u;
+ 2939: 
+ 2940:     g_SqePoolVa     = AllocContig36(SQE_POOL_PAGES * PAGE_SIZE, &g_SqePoolPa);
+ 2941:     g_SysPoolVa     = (volatile ULONG *)AllocContig36(SYS_POOL_PAGES * PAGE_SIZE, &g_SysPoolPa);
+ 2942:     g_PreemptSmmuVa = (A740_CP_SMMU_INFO *)AllocContig36(PREEMPT_SMMU_PAGES * PAGE_SIZE, &g_PreemptSmmuPa);
+ 2943:     g_Cb0KernL1Va   = (volatile ULONGLONG *)AllocContig36Cached(PAGE_SIZE, &g_Cb0KernL1Pa);
+ 2944:     if (g_PrrPageVa == NULL) {
+ 2945:         g_PrrPageVa = AllocContig36(PAGE_SIZE, &g_PrrPagePa);
+ 2946:         if (g_PrrPageVa != NULL) {
+ 2947:             RtlZeroMemory(g_PrrPageVa, PAGE_SIZE);
+ 2948:             DmbSy();
+ 2949:         }
+ 2950:     }
+ 2951:     if (g_Gicd == NULL) {
+ 2952:         g_Gicd = MapIo(PA_GICD, SZ_GICD);
+ 2953:     }
+ 2954:     if (g_DefaultAs == NULL) {
+ 2955:         g_DefaultAs = HwAsCreate(A740_ASID_KERNEL_CB0, 0u);
+ 2956:     }
+ 2957:     if (!g_SqePoolVa || !g_SysPoolVa || !g_PreemptSmmuVa || !g_Cb0KernL1Va || !g_DefaultAs) goto fail;
+ 2958: 
+ 2959:     RtlCopyMemory(g_SqePoolVa, fwBuf + 4, sqePayload);
+ 2960:     DmbSy();
+ 2961:     for (ULONG r = 0; r < A740_NR_RINGS; r++) {
+ 2962:         g_RingVa[r] = g_SysPoolVa + ((SIZE_T)r * 8u * PAGE_SIZE) / 4u;
+ 2963:     }
+ 2964:     g_MemptrsVa   = g_SysPoolVa + (32u * PAGE_SIZE) / 4u;
+ 2965:     g_PwrupVa     = g_SysPoolVa + (33u * PAGE_SIZE) / 4u;
+ 2966:     g_PostambleVa = g_SysPoolVa + (35u * PAGE_SIZE) / 4u;
+ 2967: 
+ 2968:     /* Allocate 4 x 4192 KiB (1048 pages each) real hardware preemption records (non-contiguous MDLs) */
+ 2969:     BOOLEAN preemptAllocOk = TRUE;
+ 2970:     for (ULONG r = 0; r < A740_NR_RINGS; r++) {
+ 2971:         PHYSICAL_ADDRESS lo = { 0 }, hi, skip = { 0 };
+ 2972:         hi.QuadPart = A740_SMMU_PA_LIMIT;
+ 2973:         g_PreemptRecMdl[r] = MmAllocatePagesForMdlEx(lo, hi, skip, A740_PREEMPT_RECORD_SIZE,
+ 2974:                                                      MmWriteCombined, MM_ALLOCATE_FULLY_REQUIRED);
+ 2975:         if (g_PreemptRecMdl[r] == NULL) {
+ 2976:             preemptAllocOk = FALSE;
+ 2977:             break;
+ 2978:         }
+ 2979:         g_PreemptRecVa[r] = (A740_PREEMPT_RECORD *)MmGetSystemAddressForMdlSafe(
+ 2980:             g_PreemptRecMdl[r], NormalPagePriority | MdlMappingNoExecute);
+ 2981:         if (g_PreemptRecVa[r] == NULL) {
+ 2982:             preemptAllocOk = FALSE;
+ 2983:             break;
+ 2984:         }
+ 2985:         RtlZeroMemory(g_PreemptRecVa[r], A740_PREEMPT_RECORD_SIZE);
+ 2986:     }
+ 2987: 
+ 2988:     /* Mainline arm-smmu-qcom.c: try Split TTBR1 (kernel global) + TTBR0 (per-process) first */
+ 2989:     g_SplitPagetables = TRUE;
+ 2990:     g_KernVaBase = A740_TTBR1_BASE;
+ 2991:     if (!KernTtbr1MapLocked(A740_OFF_SQE, g_SqePoolPa, SQE_POOL_PAGES, K_ATTR_SQE_RX_GLOBAL) ||
+ 2992:         !KernTtbr1MapLocked(A740_OFF_RING, g_SysPoolPa, 32u, K_ATTR_GPU_RW_GLOBAL) ||
+ 2993:         !KernTtbr1MapLocked(A740_OFF_MEMPTRS, g_SysPoolPa + 32ULL * PAGE_SIZE, 4u, K_ATTR_GPU_RW_GLOBAL) ||
+ 2994:         !KernTtbr1MapLocked(A740_OFF_PREEMPT_SMMU, g_PreemptSmmuPa, PREEMPT_SMMU_PAGES, K_ATTR_GPU_RW_GLOBAL)) {
+ 2995:         goto fail;
+ 2996:     }
+ 2997:     if (preemptAllocOk) {
+ 2998:         for (ULONG r = 0; r < A740_NR_RINGS; r++) {
+ 2999:             if (!KernTtbr1MapMdlLocked(A740_OFF_PREEMPT_REC_BASE + (ULONGLONG)r * A740_PREEMPT_REC_STRIDE,
+ 3000:                                        g_PreemptRecMdl[r], PREEMPT_REC_PAGES, K_ATTR_GPU_RW_GLOBAL)) {
+ 3001:                 preemptAllocOk = FALSE;
+ 3002:                 break;
+ 3003:             }
+ 3004:         }
+ 3005:     }
+ 3006: 
+ 3007:     if (!ProgramCb0Locked(TRUE)) goto fail;
+ 3008: 
+ 3009:     /* Hardware-verify TTBR1 translation via QTB ECATS; gracefully fall back to legacy TTBR0 if needed */
+ 3010:     if (QtbEcatsVerifyLocked(A740_TTBR1_BASE + A740_OFF_SQE, g_SqePoolPa, &ecatsPa)) {
+ 3011:         g_ActiveRings = (preemptAllocOk && !g_PreemptSelfTestFailed) ? A740_NR_RINGS : 1u;
+ 3012:         LogPrint("hw: QTB ECATS TTBR1 SPLIT MATCH PA=%llx (TCR=0x%08x, per-process TTBR0 active, hw_rings=%u)\n",
+ 3013:                  g_SqePoolPa, A740_SMMU_TCR_SPLIT_39B, g_ActiveRings);
+ 3014:     } else {
+ 3015:         LogPrint("hw: QTB ECATS TTBR1 mismatch (out=%llx exp=%llx), falling back to legacy single-TTBR0\n",
+ 3016:                  ecatsPa, g_SqePoolPa);
+ 3017:         (void)DisableCb0Locked();
+ 3018:         g_SplitPagetables = FALSE;
+ 3019:         g_KernVaBase = 0ULL;
+ 3020:         g_ActiveRings = 1u;
+ 3021:         KeWaitForSingleObject(&g_DefaultAs->Lock, Executive, KernelMode, FALSE, NULL);
+ 3022:         BOOLEAN mapped =
+ 3023:             AsMapRangeLocked(g_DefaultAs, A740_OFF_SQE, NULL, g_SqePoolPa, SQE_POOL_PAGES, K_ATTR_SQE_RX) &&
+ 3024:             AsMapRangeLocked(g_DefaultAs, A740_OFF_RING, NULL, g_SysPoolPa, 32u, K_ATTR_GPU_RW) &&
+ 3025:             AsMapRangeLocked(g_DefaultAs, A740_OFF_MEMPTRS, NULL, g_SysPoolPa + 32ULL * PAGE_SIZE, 4u, K_ATTR_GPU_RW) &&
+ 3026:             AsMapRangeLocked(g_DefaultAs, A740_OFF_PREEMPT_SMMU, NULL, g_PreemptSmmuPa, PREEMPT_SMMU_PAGES, K_ATTR_GPU_RW);
+ 3027:         KeReleaseMutex(&g_DefaultAs->Lock, FALSE);
+ 3028:         if (!mapped || !ProgramCb0Locked(FALSE)) goto fail;
+ 3029:         if (!QtbEcatsVerifyLocked(A740_OFF_SQE, g_SqePoolPa, &ecatsPa)) {
+ 3030:             LogPrint("hw: QTB ECATS legacy mismatch out=%llx exp=%llx\n", ecatsPa, g_SqePoolPa);
+ 3031:             goto fail;
+ 3032:         }
+ 3033:         LogPrint("hw: QTB ECATS legacy MATCH PA=%llx\n", g_SqePoolPa);
+ 3034:     }
+ 3035: 
+ 3036:     /* Initialize 4 per-ring A740 hardware preemption records + SMMU info blocks (exact mainline a6xx_preempt_hw_init) */
+ 3037:     A740SchedInit(&g_Sched);
+ 3038:     {
+ 3039:         ULONGLONG defTtbr0 = g_DefaultAs->L1Pa | ((ULONGLONG)g_DefaultAs->Asid << 48);
+ 3040:         for (ULONG r = 0; r < A740_NR_RINGS; r++) {
+ 3041:             A740_CP_SMMU_INFO *sinfo = (A740_CP_SMMU_INFO *)((PUCHAR)g_PreemptSmmuVa + (SIZE_T)r * PAGE_SIZE);
+ 3042:             A740PreemptSmmuInfoInit(sinfo, defTtbr0, 0u);
+ 3043:             if (g_PreemptRecVa[r] != NULL) {
+ 3044:                 A740PreemptRecordInit(g_PreemptRecVa[r],
+ 3045:                                       g_KernVaBase + A740_OFF_RING + (ULONGLONG)r * A740_RING_STRIDE_BYTES,
+ 3046:                                       g_KernVaBase + A740_OFF_MEMPTRS + (MEMPTRS_RING(r) + MEMPTRS_OFF_RPTR) * 4ULL,
+ 3047:                                       g_KernVaBase + A740_OFF_MEMPTRS + (MEMPTRS_RING(r) + MEMPTRS_OFF_BV_RPTR) * 4ULL,
+ 3048:                                       0ULL);
+ 3049:             }
+ 3050:         }
+ 3051:     }
+ 3052:     DmbSy();
+ 3053: 
+ 3054:     {
+ 3055:         BOOLEAN wasPreemptDisabled = g_PreemptSelfTestFailed;
+ 3056:         if (!ProgramA740AndStartCpLocked(fwBuf)) {
+ 3057:             if (!wasPreemptDisabled && g_PreemptSelfTestFailed) {
+ 3058:                 /* Preemption self-test failed: cleanly reset GMU+CP preserving user AS and retry in single-ring mode */
+ 3059:                 HwStopLockedEx(TRUE);
+ 3060:                 ExFreePoolWithTag(fwBuf, A740_POOL_TAG);
+ 3061:                 return HwStartLocked();
+ 3062:             }
+ 3063:             goto fail;
+ 3064:         }
+ 3065:     }
+ 3066: 
+ 3067:     KeWaitForSingleObject(&g_DcvsLock, Executive, KernelMode, FALSE, NULL);
+ 3068:     if (!g_HwMemRundownInit) {
+ 3069:         ExInitializeRundownProtection(&g_HwMemRundown);
+ 3070:         g_HwMemRundownInit = TRUE;
+=== GPU_SMMU_H (D:\workbuddy\2026-11-25-22-04-11\native_build\dby-gpu-v2\kmd\hw_a650\gpu_smmu.h L1-100) ===
+    1: // elish: see gpu_smmu.c.  One stage-1 context bank on the Adreno SMMU (MMU1, 0x3DA0000)
+    2: // for the GMU stream, with page tables this driver builds itself.
+    3: #pragma once
+    4: 
+    5: #define GPU_SMMU_BASE       0x03DA0000ull
+    6: #define GPU_SMMU_SIZE       0x10000u        // DSDT MMU1 _CRS length
+    7: 
+    8: // Streams, from the SM8250 device tree (iommus = <&adreno_smmu N mask>).
+    9: #define GPU_SMMU_SID_GPU    0u
+   10: #define GPU_SMMU_SID_GMU    5u
+   11: #define GPU_SMMU_SID_MASK   0x400u
+   12: 
+   13: typedef struct _GPU_SMMU_MAPPING {
+   14:     ULONG GmuAddress;       // address as the GMU will use it
+   15:     PHYSICAL_ADDRESS Physical;
+   16:     ULONG Size;             // multiple of PAGE_SIZE
+   17: } GPU_SMMU_MAPPING;
+   18: 
+   19: typedef struct _GPU_SMMU_CONTEXT {
+   20:     volatile UCHAR *Mmio;           // GPU_SMMU_BASE
+   21:     ULONG ContextBank;              // which context bank we took
+   22:     BOOLEAN Unpriv;                 // TRUE for GPU (PTE_AP_UNPRIV), FALSE for GMU
+   23:     ULONG StreamIndex;              // which SMR/S2CR pair we took
+   24: 
+   25:     PVOID TableVirtual;             // page table memory (contiguous)
+   26:     PHYSICAL_ADDRESS TablePhysical;
+   27:     ULONG TableSize;
+   28:     ULONG TableUsed;
+   29: 
+   30:     VOID (*Log)(PVOID Context, const CHAR *Name, ULONG Value);
+   31:     PVOID LogContext;
+   32: } GPU_SMMU_CONTEXT;
+   33: 
+   34: // Use these three in order: Begin, one Map per run of pages (the runs need not be
+   35: // contiguous with each other, and memory from an MDL can be mapped a page at a time),
+   36: // then Commit, which programs the context bank and the stream.
+   37: BOOLEAN GpuSmmuBegin(GPU_SMMU_CONTEXT *Smmu);
+   38: BOOLEAN GpuSmmuMap(GPU_SMMU_CONTEXT *Smmu, ULONG GmuAddress,
+   39:                    PHYSICAL_ADDRESS Physical, ULONG Size);
+   40: BOOLEAN GpuSmmuCommit(GPU_SMMU_CONTEXT *Smmu, ULONG StreamId, ULONG StreamMask);
+   41: 
+   42: // Convenience: Begin, Map every entry, Commit.
+   43: BOOLEAN GpuSmmuSetup(GPU_SMMU_CONTEXT *Smmu, ULONG StreamId, ULONG StreamMask,
+   44:                      const GPU_SMMU_MAPPING *Mappings, ULONG Count);
+   45: VOID GpuSmmuTeardown(GPU_SMMU_CONTEXT *Smmu);
+   46: 
+   47: // Fault status of our context bank, and the address that faulted.  Non-zero status
+   48: // means the GMU asked for something the page tables do not cover.
+   49: VOID GpuSmmuReportFaults(GPU_SMMU_CONTEXT *Smmu);
+   50: 
+   51: // v0.26 diagnostics: the firmware's global SMMU state, a hardware translation through our
+   52: // bank (PAR, bit 0 = fault), the context fault interrupt switch, and FSR/FAR reads.
+   53: VOID GpuSmmuDumpGlobal(GPU_SMMU_CONTEXT *Smmu);
+   54: ULONGLONG GpuSmmuTranslate(GPU_SMMU_CONTEXT *Smmu, ULONG Va);
+   55: VOID GpuSmmuSetFaultInterrupt(GPU_SMMU_CONTEXT *Smmu, BOOLEAN Enable);
+   56: ULONG GpuSmmuReadFsr(GPU_SMMU_CONTEXT *Smmu);
+   57: ULONG GpuSmmuReadFarLo(GPU_SMMU_CONTEXT *Smmu);
+   58: 
+   59: // v0.28: take pages out of the tables again, and make faults stall instead of terminate.
+   60: BOOLEAN GpuSmmuUnmap(GPU_SMMU_CONTEXT *Smmu, ULONG Va, ULONG Size);
+   61: VOID GpuSmmuSetStallOnFault(GPU_SMMU_CONTEXT *Smmu);
+   62: VOID GpuSmmuClearStallOnFault(GPU_SMMU_CONTEXT *Smmu);
+   63: ULONG GpuSmmuReadFsynr0(GPU_SMMU_CONTEXT *Smmu);
+   64: ULONG GpuSmmuReadGlobalFault(GPU_SMMU_CONTEXT *Smmu, ULONG Which);  // 0 GFSR, 1 GFSYNR0, 2 GFSYNR1
+=== GMU_REGS_H (D:\workbuddy\2026-11-25-22-04-11\native_build\dby-gpu-v2\kmd\hw_a650\gmu_regs.h L1-160) ===
+    1: // elish: Adreno 650 GMU register offsets, from Linux v6.6 a6xx_gmu.xml.h and a6xx.xml.h
+    2: // (work/reference/linux-adreno-v6.6).  Linux counts in dwords; these are byte offsets,
+    3: // so every value is the Linux number shifted left by 2.
+    4: #pragma once
+    5: 
+    6: // Blocks, from the SM8250 device tree gmu node.
+    7: #define GMU_BASE            0x03D6A000ull
+    8: #define GMU_SIZE            0x30000u
+    9: #define GMU_RSCC_BASE       0x03DE0000ull
+   10: #define GMU_RSCC_SIZE       0x10000u
+   11: #define GMU_PDC_BASE        0x0B290000ull
+   12: #define GMU_PDC_SIZE        0x10000u
+   13: 
+   14: #define R(dword)            ((dword) << 2)
+   15: 
+   16: // GMU block.
+   17: #define GMU_CM3_ITCM_START          R(0x0C00u)
+   18: #define GMU_CM3_DTCM_START          R(0x1C00u)
+   19: #define GMU_ICACHE_CONFIG           R(0x4C00u)
+   20: #define GMU_DCACHE_CONFIG           R(0x4C01u)
+   21: #define GMU_SYS_BUS_CONFIG          R(0x4C0Fu)
+   22: #define GMU_CM3_SYSRESET            R(0x5000u)
+   23: #define GMU_CM3_BOOT_CONFIG         R(0x5001u)
+   24: #define GMU_CM3_FW_INIT_RESULT      R(0x501Cu)
+   25: #define GMU_CM3_CFG                 R(0x502Du)
+   26: #define GMU_PWR_COL_INTER_FRAME_CTRL R(0x50C0u)
+   27: #define GMU_PWR_COL_PREEMPT_KEEPALIVE R(0x50C4u)
+   28: #define GMU_SPTPRAC_PWR_CLK_STATUS  R(0x50D0u)
+   29: #define GMU_RPMH_CTRL               R(0x50E8u)
+   30: #define GMU_CX_FAL_INTF             R(0x50F0u)
+   31: #define GMU_CX_FALNEXT_INTF         R(0x50F1u)
+   32: #define GMU_PWR_COL_CP_MSG          R(0x5100u)
+   33: #define GMU_PWR_COL_CP_RESP         R(0x5101u)
+   34: #define GMU_ALWAYS_ON_COUNTER_L     R(0x5088u)
+   35: #define GMU_HFI_CTRL_STATUS         R(0x5180u)
+   36: #define GMU_HFI_VERSION_INFO        R(0x5181u)
+   37: #define GMU_HFI_SFR_ADDR            R(0x5182u)
+   38: #define GMU_HFI_QTBL_INFO           R(0x5184u)
+   39: #define GMU_HFI_QTBL_ADDR           R(0x5185u)
+   40: #define GMU_HFI_CTRL_INIT           R(0x5186u)
+   41: #define GMU_GENERAL_7               R(0x51CCu)
+   42: #define GMU_AO_HOST_INTERRUPT_CLR   R(0x9304u)
+   43: #define GMU_AO_HOST_INTERRUPT_MASK  R(0x9306u)
+   44: #define GMU_RSCC_CONTROL_REQ        R(0x9307u)
+   45: #define GMU_RSCC_CONTROL_ACK        R(0x9308u)
+   46: #define GMU_AO_AHB_FENCE_CTRL       R(0x9310u)
+   47: #define GMU_AHB_FENCE_RANGE_0       R(0x9311u)
+   48: 
+   49: // RPMH_CTRL bits.
+   50: #define GMU_RPMH_INTERFACE_ENABLE   0x00000001u
+   51: #define GMU_RPMH_LLC_VOTE_ENABLE    0x00000010u
+   52: #define GMU_RPMH_DDR_VOTE_ENABLE    0x00000100u
+   53: #define GMU_RPMH_MX_VOTE_ENABLE     0x00000200u
+   54: #define GMU_RPMH_CX_VOTE_ENABLE     0x00000400u
+   55: #define GMU_RPMH_GFX_VOTE_ENABLE    0x00000800u
+   56: 
+   57: // RSCC block.
+   58: #define RSCC_RSC_STATUS0_DRV0       R(0x0004u)
+   59: #define RSCC_PDC_SEQ_START_ADDR     R(0x0008u)
+   60: #define RSCC_PDC_MATCH_VALUE_LO     R(0x0009u)
+   61: #define RSCC_PDC_MATCH_VALUE_HI     R(0x000Au)
+   62: #define RSCC_PDC_SLAVE_ID_DRV0      R(0x000Bu)
+   63: #define RSCC_HIDDEN_TCS_CMD0_ADDR   R(0x000Du)
+   64: #define RSCC_HIDDEN_TCS_CMD0_DATA   R(0x000Eu)
+   65: #define RSCC_OVERRIDE_START_ADDR    R(0x0100u)
+   66: #define RSCC_SEQ_BUSY_DRV0          R(0x0101u)
+   67: #define RSCC_SEQ_MEM_0_DRV0         R(0x0180u)
+   68: 
+   69: // PDC block (a650: the sequence itself lives in the AOP, only these two are written).
+   70: #define PDC_GPU_ENABLE_PDC          R(0x1140u)
+   71: #define PDC_GPU_SEQ_START_ADDR      R(0x1148u)
+   72: 
+   73: // Values the boot sequence writes, named where Linux names them.
+   74: #define GMU_BOOT_CONFIG_VALUE       0x02u
+   75: #define GMU_CM3_CFG_VALUE           0x4052u     // keep the NMI bit clear
+   76: #define GMU_AHB_FENCE_RANGE_VALUE   ((1u << 31) | (0xAu << 18) | 0xA0u)
+   77: #define GMU_PWR_COL_IFC_ACTIVE      0x09C40400u // idle level ACTIVE: no IFPC, no SPTP
+   78: #define GMU_PWR_COL_IFC_IFPC        0x09C40403u // 0x054D: idle level IFPC + HM power collapse (opt-in)
+   79: #define GMU_PDC_ENABLE_VALUE        0x80000001u
+   80: #define RSCC_PDC_SEQ_START_VALUE    0x4520u
+   81: #define RSCC_PDC_MATCH_LO_VALUE     0x4510u
+   82: #define RSCC_PDC_MATCH_HI_VALUE     0x4514u
+   83: #define RSCC_STATUS_SDE_CG_OFF      (1u << 24)
+   84: #define RSCC_STATUS_RSC_OFF         (1u << 16)
+   85: #define GMU_RSCC_REQ_WAKE           (1u << 1)
+   86: #define GMU_RSCC_REQ_SLEEP          (1u << 0)
+   87: 
+   88: // RSC sequencer microcode for the a650 family (five dwords at SEQ_MEM_0_DRV0).
+   89: #define RSCC_SEQ_MEM_A650_0         0xEAAAE5A0u
+   90: #define RSCC_SEQ_MEM_A650_1         0xE1A1EBABu
+   91: #define RSCC_SEQ_MEM_A650_2         0xA2E0A581u
+   92: #define RSCC_SEQ_MEM_A650_3         0xECAC82E2u
+   93: #define RSCC_SEQ_MEM_A650_4         0x0020EDADu
+   94: 
+   95: // FW_INIT_RESULT: which value means ready depends on the firmware version, read at
+   96: // DTCM + 0xFF8 (Linux a6xx_gmu_start).  Linux counts in dwords there too, so this is
+   97: // R(0xFF8); v0.13/v0.14 added it unshifted and read the wrong word.
+   98: #define GMU_FW_VERSION_AT_DTCM      R(0xFF8u)
+   99: #define GMU_FW_VERSION_OLD_MAX      0x20010004u
+  100: #define GMU_FW_READY_OLD            0xBABEFACEu
+  101: #define GMU_FW_READY_NEW            0x100u
+  102: #define GMU_FW_READY_NEW_MASK       0x1FFu
+=== GMU_RUN_H (D:\workbuddy\2026-11-25-22-04-11\native_build\dby-gpu-v2\kmd\hw_a650\gmu_run.h L1-100) ===
+    1: // elish: see gmu_run.c.  One attempt at bringing the GMU up, from PASSIVE_LEVEL.
+    2: #pragma once
+    3: 
+    4: #include "gmu_boot.h"
+    5: 
+    6: typedef struct _DBY_GMU_HANDLES {
+    7:     BOOLEAN Valid;
+    8:     volatile UCHAR *SmmuMmio;
+    9:     volatile UCHAR *GmuMmio;
+   10:     volatile UCHAR *GmuRscc;
+   11:     volatile UCHAR *GmuPdc;
+   12:     PVOID TablesVa;
+   13:     PHYSICAL_ADDRESS TablesPa;
+   14:     PMDL IcacheMdl;
+   15:     PVOID IcacheVa;
+   16:     PMDL DummyMdl;
+   17:     PVOID DummyVa;
+   18:     PMDL LogMdl;
+   19:     PVOID LogVa;
+   20:     PMDL HfiMdl;
+   21:     PVOID HfiVa;
+   22: } DBY_GMU_HANDLES;
+   23: 
+   24: extern DBY_GMU_HANDLES g_DbyGmuHandles;
+   25: 
+   26: BOOLEAN GmuRunOnce(GMU_LOG Log, PVOID LogContext);
+=== GMU_HFI_H (D:\workbuddy\2026-11-25-22-04-11\native_build\dby-gpu-v2\kmd\hw_a650\gmu_hfi.h L1-100) ===
+    1: // elish: see gmu_hfi.c.  HFI is the message channel between the CPU and the GMU: a
+    2: // table and two ring queues in memory both can see, plus one interrupt each way.
+    3: #pragma once
+    4: 
+    5: #include "gmu_boot.h"
+    6: 
+    7: // Queue headers are what the GMU reads to find each ring.
+    8: #pragma pack(push, 4)
+    9: typedef struct _HFI_TABLE_HEADER {
+   10:     ULONG Version;
+   11:     ULONG Size;             // dwords, header plus every queue header
+   12:     ULONG Qhdr0Offset;      // dwords from the start of the table
+   13:     ULONG QhdrSize;         // dwords
+   14:     ULONG NumQueues;
+   15:     ULONG ActiveQueues;
+   16: } HFI_TABLE_HEADER;
+   17: 
+   18: typedef struct _HFI_QUEUE_HEADER {
+   19:     ULONG Status;
+   20:     ULONG Iova;             // the queue's data, as the GMU sees it
+   21:     ULONG Type;
+   22:     ULONG Size;             // dwords
+   23:     ULONG MsgSize;
+   24:     ULONG Dropped;
+   25:     ULONG RxWatermark;
+   26:     ULONG TxWatermark;
+   27:     ULONG RxRequest;
+   28:     ULONG TxRequest;
+   29:     ULONG ReadIndex;
+   30:     ULONG WriteIndex;
+   31: } HFI_QUEUE_HEADER;
+   32: #pragma pack(pop)
+   33: 
+   34: // Ask the GMU for its firmware version over HFI.  Returns TRUE when the GMU answered;
+   35: // Version then holds what it reported.  This is the smallest round trip there is, so it
+   36: // shows the channel works without changing any GMU state.
+   37: BOOLEAN GmuHfiStart(GMU_CONTEXT *Gmu, ULONG *Version);
+   38: 
+   39: // The same channel bring-up in three separate steps (v0.25), so the caller can watch the
+   40: // GMU between them.
+   41: VOID GmuHfiPrepare(GMU_CONTEXT *Gmu);       // v0.29: before GmuBoot
+   42: VOID GmuHfiStep1Unmask(GMU_CONTEXT *Gmu);
+   43: BOOLEAN GmuHfiStep2CtrlInit(GMU_CONTEXT *Gmu);
+   44: BOOLEAN GmuHfiStep3Send(GMU_CONTEXT *Gmu);
+   45: BOOLEAN GmuHfiStepMessage(GMU_CONTEXT *Gmu, ULONG Step);   // 4 bw, 5 core fw start, 6 start, 7 set freq
+   46: BOOLEAN GmuHfiOobGpuSet(GMU_CONTEXT *Gmu);                 // v0.33: GX on via the GMU
+   47: BOOLEAN GmuHfiSetPerfLevel(ULONG PerfIndex, ULONG BwIndex);
+   48: ULONG   GmuHfiGetCurrentPerfIndex(VOID);
+   49: ULONG   GmuHfiGetCurrentFreqKhz(VOID);
+   50: VOID    GmuDcvsStart(VOID);
+   51: VOID    GmuDcvsStop(VOID);
+   52: VOID    GmuDcvsSetGpuMmio(volatile UCHAR *GpuMmio, volatile UCHAR *GpuccMmio);
+   53: VOID    GmuDcvsNotifySubmit(VOID);
+   54: VOID    GmuDcvsNotifyFState(ULONG FState);
+   55: VOID    GmuDcvsSetFStateSync(ULONG FState);
+   56: VOID    GmuDcvsSetSuspended(BOOLEAN Suspended);
+   57: LONG    GmuDcvsGetTempMc(VOID);
+   58: ULONG   GmuDcvsGetCoolState(VOID);
+   59: VOID    GmuDcvsGetStats(ULONG *PerfIndex, ULONG *FreqKhz, ULONG *BoostCount, ULONG *IdleCount, ULONG *SubmitSeq);
+   60: VOID    GmuDcvsGetPowerStats(ULONG *FState, ULONG *FStateTransitions, ULONG *Suspended, ULONG *HfiFails);
+   61: 
+   62: // v0.28: called right after the doorbell and after every 5 ms wait chunk, when set.
+   63: extern VOID (*g_HfiPollHook)(PVOID Context);
+   64: extern PVOID g_HfiPollContext;
+   65: extern ULONG g_HfiDdrLevel;     // Q1b: 0 = bw table "off" only, 1 = + DDR level voted with the GPU freq
+   66: extern ULONG g_GmuIfpcEnable;   // 0x054D: opt-in SM8250 GMU IFPC hardware power collapse (default 0)
+=== MDP_SCANOUT_H (D:\workbuddy\2026-11-25-22-04-11\native_build\dby-gpu-v2\ref\Adreno740-KMD\mdp_scanout.h L1-220) ===
+    1: #pragma once
+    2: /*
+    3:  * mdp_scanout.h - Qualcomm SM8550 MDSS/MDP Zero-Copy Direct Scanout Engine
+    4:  * Target: Xiaomi Pad 6S Pro (sheng) dual-DSI N81A panel (3048x2032 @ 120/144 Hz).
+    5:  * Programs MDP SSPP VIG0/VIG1 source address + CTL_FLUSH directly from WDDM
+    6:  * primary allocation physical/IOVA addresses with zero CPU framebuffer copy.
+    7:  */
+    8: #include <stdint.h>
+    9: 
+   10: #define MDP_BASE_PA             0x0AE01000ULL
+   11: #define MDP_SIZE                0x0008F000U
+   12: #define DISP_CC_BASE_PA         0x0AF00000ULL
+   13: #define DISP_CC_SIZE            0x00020000U
+   14: 
+   15: /* SM8550 DPU v9.0 (MDSS_MDP) verified register offsets (mainline dpu_9_0_sm8550.h / dpu_hw_ctl.c) */
+   16: #define DPU_CTL0_OFFSET         0x00015000U
+   17: #define DPU_CTL_STRIDE          0x00001000U
+   18: #define DPU_CTL_COUNT           6U
+   19: #define DPU_CTL_FLUSH           0x0018U
+   20: #define DPU_CTL_START           0x001CU
+   21: #define DPU_CTL_INTF_ACTIVE     0x00F4U
+   22: #define DPU_CTL_FETCH_PIPE_ACT  0x00FCU
+   23: 
+   24: #define DPU_SSPP_VIG0_OFFSET    0x00004000U
+   25: #define DPU_SSPP_VIG1_OFFSET    0x00006000U
+   26: #define DPU_SSPP_DMA0_OFFSET    0x00024000U
+   27: #define DPU_SSPP_STRIDE         0x00002000U
+   28: #define DPU_SSPP_SRC0_ADDR          0x0014U
+   29: #define DPU_SSPP_SRC_YSTRIDE0       0x0024U
+   30: #define DPU_SSPP_SRC_FORMAT         0x0030U
+   31: #define DPU_SSPP_SRC_UNPACK_PATTERN 0x0034U /* Mainline dpu_hw_sspp.c:32 SSPP_SRC_UNPACK_PATTERN */
+   32: 
+   33: /* Mainline dpu_hw_sspp.c:304 + mdp_kms.h: C0_G_Y=0, C1_B_Cb=1, C2_R_Cr=2, C3_ALPHA=3.
+   34:  * Little-endian BGRA/BGRX bytes [B,G,R,A] -> (3<<24)|(2<<16)|(0<<8)|(1<<0) = 0x03020001
+   35:  * Little-endian RGBA/RGBX bytes [R,G,B,A] -> (3<<24)|(1<<16)|(0<<8)|(2<<0) = 0x03010002 */
+   36: #define DPU_SSPP_UNPACK_BGRA        0x03020001U
+   37: #define DPU_SSPP_UNPACK_RGBA        0x03010002U
+   38: 
+   39: #define DPU_INTF1_OFFSET        0x00035000U
+   40: #define DPU_INTF2_OFFSET        0x00036000U
+   41: #define DPU_INTF_FRAME_CNT      0x00ACU
+   42: 
+   43: /* CTL_FLUSH bits (mainline dpu_hw_ctl.c): VIG0..3 = bits 0,1,2,18; DMA0..3 = bits 11,12,24,25 */
+   44: #define DPU_FLUSH_VIG0          (1U << 0)
+   45: #define DPU_FLUSH_VIG1          (1U << 1)
+   46: #define DPU_FLUSH_VIG2          (1U << 2)
+   47: #define DPU_FLUSH_VIG3          (1U << 18)
+   48: #define DPU_FLUSH_DMA0          (1U << 11)
+   49: #define DPU_FLUSH_DMA1          (1U << 12)
+   50: #define DPU_FLUSH_DMA2          (1U << 24)
+   51: #define DPU_FLUSH_DMA3          (1U << 25)
+   52: #define DPU_FLUSH_DUAL_VIG      (DPU_FLUSH_VIG0 | DPU_FLUSH_VIG1)
+   53: 
+   54: /* Format bits for linear XRGB8888 / ARGB8888 vs UBWC 4.0 compressed */
+   55: #define DPU_FMT_UBWC_ENABLE     (1U << 19)
+   56: 
+   57: typedef struct mdp_direct_flip {
+   58:     uint64_t surface_pa;
+   59:     uint32_t width;
+   60:     uint32_t height;
+   61:     uint32_t stride_bytes;
+   62:     uint32_t ubwc_enabled;
+   63:     uint32_t flip_seq;
+   64: } mdp_direct_flip_t;
+   65: 
+   66: static inline uint32_t mdp_compute_dual_dsi_right_offset(uint32_t width, uint32_t bpp) {
+   67:     /* Dual-DSI split: VIG0 scans left half [0..width/2), VIG1 scans right half [width/2..width) */
+   68:     return (width / 2U) * bpp;
+   69: }
+   70: 
+   71: static inline uint32_t mdp_sspp_unpack_for_format(uint32_t d3d_format, uint32_t orig_bgra_unpack) {
+   72:     /* D3DDDIFMT_A8B8G8R8 (32) / D3DDDIFMT_X8B8G8R8 (33): RGBA in memory -> swap R(2) and B(1) */
+   73:     if (d3d_format == 32U || d3d_format == 33U) {
+   74:         return DPU_SSPP_UNPACK_RGBA;
+   75:     }
+   76:     return (orig_bgra_unpack != 0U) ? orig_bgra_unpack : DPU_SSPP_UNPACK_BGRA;
+   77: }
+=== DPU6_MPO_H (D:\workbuddy\2026-11-25-22-04-11\native_build\dby-gpu-v2\kmd\wddm\dpu6_mpo.h L1-220) ===
+    1: /*
+    2:  * dpu6_mpo.h - SM8250 DPU 6.0 (DPU 6.2-class) Real Multi-Plane Hardware MPO3 Engine
+    3:  *
+    4:  * Verified against Linux mainline drivers/gpu/drm/msm/disp/dpu1/catalog/dpu_6_0_sm8250.h,
+    5:  * dpu_hw_ctl.c, dpu_hw_lm.c, and dpu_hw_sspp.c:
+    6:  *   - MDP_BASE_PA = 0x0AE01000 (MDSS 0x0AE00000 + 0x1000)
+    7:  *   - Dual-LM Source Split: LM_0 (0x44000) + LM_1 (0x45000), panel 1600x2560 @ 120 Hz (half = 800)
+    8:  *   - 3 SSPP Pairs (3 simultaneous hardware overlay planes):
+    9:  *       Pair 0: VIG0 (0x04000) + VIG1 (0x06000)  [Primary / Bottom]
+   10:  *       Pair 1: DMA0 (0x24000) + DMA1 (0x26000)  [Overlay 1]
+   11:  *       Pair 2: DMA2 (0x28000) + DMA3 (0x2A000)  [Overlay 2]
+   12:  */
+   13: #pragma once
+   14: 
+   15: #include <ntddk.h>
+   16: 
+   17: #define DPU6_MPO_MAX_PLANES         3u
+   18: #define DPU6_MPO_MAX_PIPES          6u
+   19: 
+   20: #define DPU6_MDP_BASE_PA            0x0AE01000ull
+   21: #define DPU6_LM0_OFF                0x44000u
+   22: #define DPU6_LM1_OFF                0x45000u
+   23: #define DPU6_SSPP_VIG0_OFF          0x04000u
+   24: #define DPU6_SSPP_VIG1_OFF          0x06000u
+   25: #define DPU6_SSPP_DMA0_OFF          0x24000u
+   26: #define DPU6_SSPP_DMA1_OFF          0x26000u
+   27: #define DPU6_SSPP_DMA2_OFF          0x28000u
+   28: #define DPU6_SSPP_DMA3_OFF          0x2A000u
+   29: 
+   30: /* CTL register offsets (relative to active CTL_n base inside 0x0AE02000) */
+   31: #define DPU6_CTL_LAYER_LM0          0x000u
+   32: #define DPU6_CTL_LAYER_LM1          0x004u
+   33: #define DPU6_CTL_FLUSH              0x018u
+   34: #define DPU6_CTL_LAYER_EXT_LM0      0x040u
+   35: #define DPU6_CTL_LAYER_EXT_LM1      0x044u
+   36: #define DPU6_CTL_LAYER_EXT2_LM0     0x070u
+   37: #define DPU6_CTL_LAYER_EXT2_LM1     0x074u
+   38: #define DPU6_CTL_FETCH_PIPE_ACT     0x0FCu
+   39: 
+   40: #define DPU6_CTL_BORDER_OUT         (1u << 24)
+   41: #define DPU6_FLUSH_VIG0             (1u << 0)
+   42: #define DPU6_FLUSH_VIG1             (1u << 1)
+   43: #define DPU6_FLUSH_LM0              (1u << 6)
+   44: #define DPU6_FLUSH_LM1              (1u << 7)
+   45: #define DPU6_FLUSH_DMA0             (1u << 11)
+   46: #define DPU6_FLUSH_DMA1             (1u << 12)
+   47: #define DPU6_FLUSH_CTL              (1u << 17)
+   48: #define DPU6_FLUSH_DMA2             (1u << 24)
+   49: #define DPU6_FLUSH_DMA3             (1u << 25)
+   50: #define DPU6_FLUSH_ALL_MPO          (DPU6_FLUSH_VIG0 | DPU6_FLUSH_VIG1 | DPU6_FLUSH_DMA0 | \
+   51:                                      DPU6_FLUSH_DMA1 | DPU6_FLUSH_DMA2 | DPU6_FLUSH_DMA3 | \
+   52:                                      DPU6_FLUSH_LM0 | DPU6_FLUSH_LM1 | DPU6_FLUSH_CTL)
+   53: 
+   54: /* Layer Mixer register offsets */
+   55: #define DPU6_LM_OP_MODE             0x000u
+   56: #define DPU6_LM_OUT_SIZE            0x004u
+   57: #define DPU6_LM_BORDER_COLOR_0      0x008u
+   58: #define DPU6_LM_STAGE0_BASE         0x020u
+   59: #define DPU6_LM_STAGE_STRIDE        0x018u
+   60: #define DPU6_LM_BLEND_OP            0x000u
+   61: #define DPU6_LM_BLEND_ALPHA         0x004u
+   62: 
+   63: #define DPU6_BLEND_OP_OPAQUE        0x00000100u
+   64: #define DPU6_BLEND_OP_PREMULTI      0x00000600u
+   65: #define DPU6_BLEND_ALPHA_OPAQUE     0x00FF0000u
+   66: 
+   67: /* SSPP register offsets */
+   68: #define DPU6_SSPP_SRC_SIZE          0x000u
+   69: #define DPU6_SSPP_SRC_XY            0x008u
+   70: #define DPU6_SSPP_OUT_SIZE          0x00Cu
+   71: #define DPU6_SSPP_OUT_XY            0x010u
+   72: #define DPU6_SSPP_SRC0_ADDR         0x014u
+   73: #define DPU6_SSPP_SRC1_ADDR         0x018u
+   74: #define DPU6_SSPP_SRC_YSTRIDE0      0x024u
+   75: #define DPU6_SSPP_SRC_YSTRIDE1      0x028u
+   76: #define DPU6_SSPP_SRC_FORMAT        0x030u
+   77: #define DPU6_SSPP_SRC_UNPACK        0x034u
+   78: #define DPU6_SSPP_SRC_OP_MODE       0x038u
+   79: #define DPU6_SSPP_DANGER_LUT        0x060u
+   80: #define DPU6_SSPP_SAFE_LUT          0x064u
+   81: #define DPU6_SSPP_QOS_CTRL          0x06Cu
+   82: #define DPU6_SSPP_CREQ_LUT_0        0x074u
+   83: #define DPU6_SSPP_CREQ_LUT_1        0x078u
+   84: #define DPU6_SSPP_PE_C0_LR          0x100u
+   85: #define DPU6_SSPP_PE_C0_TB          0x104u
+   86: #define DPU6_SSPP_PE_C0_REQ         0x108u
+   87: #define DPU6_SSPP_PE_C1C2_LR        0x110u
+   88: #define DPU6_SSPP_PE_C1C2_TB        0x114u
+   89: #define DPU6_SSPP_PE_C1C2_REQ       0x118u
+   90: #define DPU6_SSPP_PE_C3_LR          0x120u
+   91: #define DPU6_SSPP_PE_C3_TB          0x124u
+   92: #define DPU6_SSPP_PE_C3_REQ         0x128u
+   93: #define DPU6_SSPP_CDP_CNTL          0x134u
+   94: 
+   95: /* VIG-only QSEED3L (0x0A00) and CSC10 (0x1A00) inside 8 KB VIG0/VIG1 MMIO block */
+   96: #define DPU6_VIG_QSEED_BASE         0x0A00u
+   97: #define DPU6_QSEED_OP_MODE          0x004u
+   98: #define DPU6_QSEED_PHASE_STEP_YH    0x010u
+   99: #define DPU6_QSEED_PHASE_STEP_YV    0x014u
+  100: #define DPU6_QSEED_PHASE_STEP_UH    0x018u
+  101: #define DPU6_QSEED_PHASE_STEP_UV    0x01Cu
+  102: #define DPU6_QSEED_PRELOAD          0x020u
+  103: #define DPU6_QSEED_SRC_Y_RGB        0x040u
+  104: #define DPU6_QSEED_SRC_UV           0x044u
+  105: #define DPU6_QSEED_DST_SIZE         0x048u
+  106: #define DPU6_QSEED_PHASE_INIT_YH    0x090u
+  107: #define DPU6_QSEED_PHASE_INIT_YV    0x094u
+  108: #define DPU6_QSEED_PHASE_INIT_UH    0x098u
+  109: #define DPU6_QSEED_PHASE_INIT_UV    0x09Cu
+  110: 
+  111: #define DPU6_VIG_CSC10_OP_MODE      0x1A00u
+  112: #define DPU6_VIG_CSC10_COEFF_OFF    0x1A04u
+  113: 
+  114: /* Linear NV12 SSPP format / unpack (mainline dpu_hw_sspp.c + mdp_format.c) */
+  115: #define DPU6_HW_FMT_NV12            0x0192923Fu
+  116: #define DPU6_HW_UNPACK_NV12         0x00000201u
+  117: 
+  118: /* D3DDDIFORMAT subset supported natively by DPU 6.0 SSPPs */
+  119: #define DPU6_FMT_A8R8G8B8           21u
+  120: #define DPU6_FMT_X8R8G8B8           22u
+  121: #define DPU6_FMT_A8B8G8R8           32u
+  122: #define DPU6_FMT_X8B8G8R8           33u
+  123: #define DPU6_FMT_NV12               0x3231564Eu
+  124: 
+  125: #define DPU6_CSC_NONE               0u
+  126: #define DPU6_CSC_601L               1u
+  127: #define DPU6_CSC_709L               2u
+  128: #define DPU6_CSC_709F               3u
+  129: 
+  130: typedef struct _DPU6_MPO_PLANE {
+  131:     BOOLEAN Enabled;
+  132:     BOOLEAN AlphaBlend;
+  133:     ULONG   LayerIndex;
+  134:     ULONG   Format;
+  135:     ULONG   Iova;
+  136:     ULONG   UvIova;
+  137:     ULONG   Pitch;
+  138:     ULONG   UvPitch;
+  139:     ULONG   CscMode;
+  140:     LONG    SrcL, SrcT, SrcR, SrcB;
+  141:     LONG    DstL, DstT, DstR, DstB;
+  142:     ULONGLONG PresentId;
+  143: } DPU6_MPO_PLANE;
+  144: 
+  145: typedef struct _DPU6_MPO_HW {
+  146:     BOOLEAN         Initialized;
+  147:     BOOLEAN         MultiPlaneEngaged;
+  148:     ULONG           PanelW;
+  149:     ULONG           PanelH;
+  150:     volatile UCHAR  *CtlBase;
+  151:     ULONG           CtlOffsets[2];
+  152:     ULONG           CtlCount;
+  153:     volatile UCHAR  *Lm0;
+  154:     volatile UCHAR  *Lm1;
+  155:     volatile UCHAR  *Sspp[DPU6_MPO_MAX_PIPES]; /* 0:VIG0, 1:VIG1, 2:DMA0, 3:DMA1, 4:DMA2, 5:DMA3 */
+  156:     volatile UCHAR  *VigExt[2];                /* 8 KB mappings for VIG0/VIG1 (QSEED3L + CSC10) */
+  157:     /* Boot snapshot from VIG0/CTL/LM so single-plane restore is bit-exact */
+  158:     ULONG           BootCtlLayer0;
+  159:     ULONG           BootCtlLayer1;
+  160:     ULONG           BootCtlExt0;
+  161:     ULONG           BootCtlExt1;
+  162:     ULONG           BootCtlExt2_0;
+  163:     ULONG           BootCtlExt2_1;
+  164:     ULONG           BootFetchActive;
+  165:     ULONG           BootVigFormat;
+  166:     ULONG           BootVigUnpack;
+  167:     ULONG           BootVigOpMode;
+  168:     ULONG           BootDangerLut;
+  169:     ULONG           BootSafeLut;
+  170:     ULONG           BootQosCtrl;
+  171:     ULONG           BootCreqLut0;
+  172:     ULONG           BootCreqLut1;
+  173:     ULONG           BootCdpCntl;
+  174:     ULONG           BootLm0OpMode;
+  175:     ULONG           BootLm1OpMode;
+  176:     ULONG           BootLm0OutSize;
+  177:     ULONG           BootLm1OutSize;
+  178:     ULONG           BootLm0Border;
+  179:     ULONG           BootLm1Border;
+  180:     ULONG           BootLm0Stage0Op;
+  181:     ULONG           BootLm0Stage0Alpha;
+  182:     ULONG           BootLm1Stage0Op;
+  183:     ULONG           BootLm1Stage0Alpha;
+  184:     /* 0x054A (D-H4): Cached layout for address-only iFlip fast path */
+  185:     ULONG           LastPlaneCount;
+  186:     DPU6_MPO_PLANE  LastPlanes[DPU6_MPO_MAX_PLANES];
+  187:     ULONG           LastPipeMask[DPU6_MPO_MAX_PLANES];
+  188:     /* Telemetry & previous commit flush mask for clean pipe detachment */
+  189:     ULONG           LastFlushMask;
+  190:     ULONG           CommitsSingle;
+  191:     ULONG           CommitsMulti;
+  192:     ULONG           CommitsFastFlip;
+  193:     ULONG           CommitsYuv;
+  194:     ULONG           CommitsScaled;
+  195:     ULONG           Restores;
+  196: } DPU6_MPO_HW;
+  197: 
+  198: typedef VOID (*DPU6_LOG_FN)(const char *msg, ULONG64 val);
+  199: 
+  200: BOOLEAN Dpu6MpoInit(
+  201:     DPU6_MPO_HW *hw,
+  202:     volatile UCHAR *ctlBase,
+  203:     const ULONG *ctlOffsets,
+  204:     ULONG ctlCount,
+  205:     volatile UCHAR *vig0,
+  206:     volatile UCHAR *vig1,
+  207:     ULONG panelW,
+  208:     ULONG panelH,
+  209:     DPU6_LOG_FN logFn);
+  210: 
+  211: VOID Dpu6MpoCleanup(DPU6_MPO_HW *hw);
+  212: 
+  213: BOOLEAN Dpu6MpoCommitPlanes(
+  214:     DPU6_MPO_HW *hw,
+  215:     const DPU6_MPO_PLANE *planes,
+  216:     ULONG planeCount);
+  217: 
+  218: ULONG Dpu6MpoRestoreSinglePlane(
+  219:     DPU6_MPO_HW *hw,
+  220:     ULONG iovaOrPa);
+=== DBY_DISP_120HZ (D:\workbuddy\2026-11-25-22-04-11\native_build\dby-gpu-v2\kmd\wddm\dbygpu.c L1430-1640) ===
+ 1430: static VOID EgIntfTryPanel120Hz(ULONG hs1, ULONG vp1)
+ 1431: {
+ 1432:     // Stock DBY-W09 NT36523 120 Hz switch (Page 0x2A, reg 0x23 = 0x0D; 60 Hz = 0x0C):
+ 1433:     // { 0xFF, 0x2A }, { 0xFB, 0x01 }, { 0x23, 0x0D }, { 0xFF, 0x10 }
+ 1434:     static const ULONG kDbyCmd120[8] = {
+ 1435:         0x40390002u, 0xFFFF2AFFu,
+ 1436:         0x40390002u, 0xFFFF01FBu,
+ 1437:         0x40390002u, 0xFFFF0D23u,
+ 1438:         0xC0390002u, 0xFFFF10FFu
+ 1439:     };
+ 1440:     PHYSICAL_ADDRESS pa2, dpa0, dpa1, cpa;
+ 1441:     volatile UCHAR *dsi0 = NULL, *dsi1 = NULL, *ctl = NULL;
+ 1442:     BOOLEAN unmapCtl = FALSE, dcsDone = FALSE;
+ 1443:     ULONG te2, hs2, vp2, vpNew, newVtotal, pf1, pf2, pfNew;
+ 1444:     ULONG dsiTot0, dsiTot1, newDsiTot, f0, ln0, f1, ln1, tries, n, flushApplied = 0;
+ 1445:     LARGE_INTEGER delay;
+ 1446: 
+ 1447:     if (g_FbHz != 120u || g_DbyCrashGuarded || g_Intf1Vtotal < 5000u || g_Intf1Vtotal > 6200u) {
+ 1448:         return;
+ 1449:     }
+ 1450:     newVtotal = g_Intf1Vtotal / 2u;
+ 1451:     vpNew = newVtotal * g_Intf1Htotal;
+ 1452:     if (newVtotal <= g_Intf1Vend + 8u) {
+ 1453:         EgLog("hz120: target vtotal too small for active end, skipped", newVtotal);
+ 1454:         return;
+ 1455:     }
+ 1456:     pa2.QuadPart = (LONGLONG)EG_INTF2_PAGE_PA;
+ 1457:     g_Intf2 = (volatile UCHAR *)MmMapIoSpaceEx(pa2, PAGE_SIZE, PAGE_READWRITE | PAGE_NOCACHE);
+ 1458:     if (g_Intf2 == NULL) {
+ 1459:         EgLog("hz120: intf2 map failed", 0);
+ 1460:         return;
+ 1461:     }
+ 1462:     g_Intf2 += EG_INTF2_OFS;
+ 1463:     te2 = READ_REGISTER_ULONG((volatile ULONG *)(g_Intf2 + EG_INTF_TE_EN));
+ 1464:     hs2 = READ_REGISTER_ULONG((volatile ULONG *)(g_Intf2 + EG_INTF_HSYNC_CTL));
+ 1465:     vp2 = READ_REGISTER_ULONG((volatile ULONG *)(g_Intf2 + EG_INTF_VSYNC_PERIOD));
+ 1466:     pf1 = READ_REGISTER_ULONG((volatile ULONG *)(g_Intf1 + EG_INTF_PROG_FETCH));
+ 1467:     pf2 = READ_REGISTER_ULONG((volatile ULONG *)(g_Intf2 + EG_INTF_PROG_FETCH));
+ 1468:     EgLog("hz120: intf2 te / hsync", ((ULONG64)te2 << 32) | hs2);
+ 1469:     EgLog("hz120: intf1/2 prog_fetch", ((ULONG64)pf1 << 32) | pf2);
+ 1470:     if (hs2 != hs1 || vp2 != vp1) {
+ 1471:         EgLog("hz120: intf2 mismatch, skipped", 0);
+ 1472:         return;
+ 1473:     }
+ 1474:     dpa0.QuadPart = (LONGLONG)EG_DSI0_PAGE_PA;
+ 1475:     dpa1.QuadPart = (LONGLONG)EG_DSI1_PAGE_PA;
+ 1476:     dsi0 = (volatile UCHAR *)MmMapIoSpaceEx(dpa0, PAGE_SIZE, PAGE_READWRITE | PAGE_NOCACHE);
+ 1477:     dsi1 = (volatile UCHAR *)MmMapIoSpaceEx(dpa1, PAGE_SIZE, PAGE_READWRITE | PAGE_NOCACHE);
+ 1478:     if (dsi0 == NULL || dsi1 == NULL) {
+ 1479:         EgLog("hz120: dsi0/1 map failed", 0);
+ 1480:         if (dsi0) MmUnmapIoSpace((PVOID)dsi0, PAGE_SIZE);
+ 1481:         if (dsi1) MmUnmapIoSpace((PVOID)dsi1, PAGE_SIZE);
+ 1482:         return;
+ 1483:     }
+ 1484:     dsiTot0 = READ_REGISTER_ULONG((volatile ULONG *)(dsi0 + EG_DSI6G_VID_TOTAL));
+ 1485:     dsiTot1 = READ_REGISTER_ULONG((volatile ULONG *)(dsi1 + EG_DSI6G_VID_TOTAL));
+ 1486:     EgLog("hz120: dsi0/1 vid_total", ((ULONG64)dsiTot0 << 32) | dsiTot1);
+ 1487:     EgLogFlushNow();
+ 1488:     if (((dsiTot0 >> 16) + 1u) != g_Intf1Vtotal || ((dsiTot1 >> 16) + 1u) != g_Intf1Vtotal) {
+ 1489:         EgLog("hz120: dsi vid_total mismatch, skipped", dsiTot0);
+ 1490:         MmUnmapIoSpace((PVOID)dsi0, PAGE_SIZE);
+ 1491:         MmUnmapIoSpace((PVOID)dsi1, PAGE_SIZE);
+ 1492:         return;
+ 1493:     }
+ 1494:     newDsiTot = ((newVtotal - 1u) << 16) | (dsiTot0 & 0xFFFFu);
+ 1495:     pfNew = ((g_Intf1Vend + 1u) * g_Intf1Htotal) + 1u;
+ 1496: 
+ 1497:     ctl = g_DpuCtl;
+ 1498:     if (ctl == NULL) {
+ 1499:         cpa.QuadPart = (LONGLONG)EG_DPU_CTL_PAGE_PA;
+ 1500:         ctl = (volatile UCHAR *)MmMapIoSpaceEx(cpa, PAGE_SIZE, PAGE_READWRITE | PAGE_NOCACHE);
+ 1501:         unmapCtl = (ctl != NULL);
+ 1502:     }
+ 1503: 
+ 1504:     // Step 1: Wait until scanout is safely inside the active area (far from VBlank boundary)
+ 1505:     for (tries = 0; tries < 200; tries++) {
+ 1506:         EgIntf1ReadPos(&f0, &ln0);
+ 1507:         if (ln0 >= g_Intf1Vstart + 100u && ln0 <= g_Intf1Vend - 400u) {
+ 1508:             break;
+ 1509:         }
+ 1510:         KeStallExecutionProcessor(100);
+ 1511:     }
+ 1512: 
+ 1513:     // Step 2: Arm double-buffered DSI0/DSI1 VID_TOTAL for the upcoming VSync
+ 1514:     WRITE_REGISTER_ULONG((volatile ULONG *)(dsi0 + EG_DSI6G_TIMING_DB), 1u);
+ 1515:     WRITE_REGISTER_ULONG((volatile ULONG *)(dsi0 + EG_DSI6G_VID_TOTAL), newDsiTot);
+ 1516:     WRITE_REGISTER_ULONG((volatile ULONG *)(dsi0 + EG_DSI6G_TIMING_FL), 1u);
+ 1517:     WRITE_REGISTER_ULONG((volatile ULONG *)(dsi1 + EG_DSI6G_TIMING_DB), 1u);
+ 1518:     WRITE_REGISTER_ULONG((volatile ULONG *)(dsi1 + EG_DSI6G_VID_TOTAL), newDsiTot);
+ 1519:     WRITE_REGISTER_ULONG((volatile ULONG *)(dsi1 + EG_DSI6G_TIMING_FL), 1u);
+ 1520: 
+ 1521:     // Step 3: Program INTF_1 / INTF_2 timing + SM8250 DPU v6.0 two-level CTL_INTF_FLUSH + BIT(31)
+ 1522:     WRITE_REGISTER_ULONG((volatile ULONG *)(g_Intf1 + EG_INTF_VSYNC_PERIOD), vpNew);
+ 1523:     WRITE_REGISTER_ULONG((volatile ULONG *)(g_Intf2 + EG_INTF_VSYNC_PERIOD), vpNew);
+ 1524:     if (pf1 != 0 && pf1 >= vpNew) {
+ 1525:         WRITE_REGISTER_ULONG((volatile ULONG *)(g_Intf1 + EG_INTF_PROG_FETCH), pfNew);
+ 1526:     }
+ 1527:     if (pf2 != 0 && pf2 >= vpNew) {
+ 1528:         WRITE_REGISTER_ULONG((volatile ULONG *)(g_Intf2 + EG_INTF_PROG_FETCH), pfNew);
+ 1529:     }
+ 1530:     KeMemoryBarrier();
+ 1531:     if (ctl != NULL) {
+ 1532:         for (n = 0; n < 6; n++) {
+ 1533:             ULONG o = n * 0x200u;
+ 1534:             ULONG intf = DPU_RD(ctl, o + EG_CTL_INTF_ACTIVE);
+ 1535:             if ((intf & 0x6u) != 0) {
+ 1536:                 DPU_WR(ctl, o + EG_CTL_INTF_FLUSH, intf & 0x6u);
+ 1537:                 DPU_WR(ctl, o + EG_CTL_FLUSH, (1u << 31));
+ 1538:                 flushApplied |= (intf & 0x6u);
+ 1539:             }
+ 1540:         }
+ 1541:         KeMemoryBarrier();
+ 1542:     }
+ 1543: 
+ 1544:     // Step 3.5: Broadcast NT36523 120 Hz HS-mode DCS command on VFP line 1 (activeEnd + 1 = 2802)
+ 1545:     // so DDIC latches 120 Hz internal timing on the exact same VSync edge as DSI0/1 + DPU INTF1/2.
+ 1546:     dcsDone = EgDsiSendBroadcastHsDcs(dsi0, dsi1, kDbyCmd120, 8u, g_Intf1Vend + 1u);
+ 1547: 
+ 1548:     // Step 4: Wait for Frame 1 VSync wrap (line < 200) then clear DSI TIMING_DB_MODE
+ 1549:     for (tries = 0; tries < 250; tries++) {
+ 1550:         EgIntf1ReadPos(&f1, &ln1);
+ 1551:         if (f1 != f0 && ln1 >= 1u && ln1 < 200u) {
+ 1552:             break;
+ 1553:         }
+ 1554:         KeStallExecutionProcessor(100);
+ 1555:     }
+ 1556:     WRITE_REGISTER_ULONG((volatile ULONG *)(dsi0 + EG_DSI6G_TIMING_DB), 0u);
+ 1557:     WRITE_REGISTER_ULONG((volatile ULONG *)(dsi1 + EG_DSI6G_TIMING_DB), 0u);
+ 1558:     KeMemoryBarrier();
+ 1559: 
+ 1560:     // Step 5: Measure real frame rate over 100 ms (~12 frames at 120 Hz, ~6 at 60 Hz)
+ 1561:     EgIntf1ReadPos(&f0, &ln0);
+ 1562:     delay.QuadPart = -1000000LL;
+ 1563:     KeDelayExecutionThread(KernelMode, FALSE, &delay);
+ 1564:     EgIntf1ReadPos(&f1, &ln1);
+ 1565:     {
+ 1566:         ULONG df = f1 - f0;
+ 1567:         ULONG rbDsi0 = READ_REGISTER_ULONG((volatile ULONG *)(dsi0 + EG_DSI6G_VID_TOTAL));
+ 1568:         EgLog("hz120: ctl intf_flush / dframe(100ms)", ((ULONG64)flushApplied << 32) | df);
+ 1569:         EgLog("hz120: dsi0 vid_total rb", rbDsi0);
+ 1570:         EgLogFlushNow();
+ 1571:         if (!dcsDone || df == 0) {
+ 1572:             // Revert immediately if DCS failed or timing engine stalled (prevents black screen)
+ 1573:             WRITE_REGISTER_ULONG((volatile ULONG *)(dsi0 + EG_DSI6G_TIMING_DB), 1u);
+ 1574:             WRITE_REGISTER_ULONG((volatile ULONG *)(dsi0 + EG_DSI6G_VID_TOTAL), dsiTot0);
+ 1575:             WRITE_REGISTER_ULONG((volatile ULONG *)(dsi0 + EG_DSI6G_TIMING_FL), 1u);
+ 1576:             WRITE_REGISTER_ULONG((volatile ULONG *)(dsi1 + EG_DSI6G_TIMING_DB), 1u);
+ 1577:             WRITE_REGISTER_ULONG((volatile ULONG *)(dsi1 + EG_DSI6G_VID_TOTAL), dsiTot1);
+ 1578:             WRITE_REGISTER_ULONG((volatile ULONG *)(dsi1 + EG_DSI6G_TIMING_FL), 1u);
+ 1579:             WRITE_REGISTER_ULONG((volatile ULONG *)(g_Intf1 + EG_INTF_VSYNC_PERIOD), vp1);
+ 1580:             WRITE_REGISTER_ULONG((volatile ULONG *)(g_Intf2 + EG_INTF_VSYNC_PERIOD), vp1);
+ 1581:             if (pf1 != 0) WRITE_REGISTER_ULONG((volatile ULONG *)(g_Intf1 + EG_INTF_PROG_FETCH), pf1);
+ 1582:             if (pf2 != 0) WRITE_REGISTER_ULONG((volatile ULONG *)(g_Intf2 + EG_INTF_PROG_FETCH), pf2);
+ 1583:             if (ctl != NULL && flushApplied != 0) {
+ 1584:                 for (n = 0; n < 6; n++) {
+ 1585:                     ULONG o = n * 0x200u;
+ 1586:                     ULONG intf = DPU_RD(ctl, o + EG_CTL_INTF_ACTIVE);
+ 1587:                     if ((intf & 0x6u) != 0) {
+ 1588:                         DPU_WR(ctl, o + EG_CTL_INTF_FLUSH, intf & 0x6u);
+ 1589:                         DPU_WR(ctl, o + EG_CTL_FLUSH, (1u << 31));
+ 1590:                     }
+ 1591:                 }
+ 1592:             }
+ 1593:             KeMemoryBarrier();
+ 1594:             WRITE_REGISTER_ULONG((volatile ULONG *)(dsi0 + EG_DSI6G_TIMING_DB), 0u);
+ 1595:             WRITE_REGISTER_ULONG((volatile ULONG *)(dsi1 + EG_DSI6G_TIMING_DB), 0u);
+ 1596:             EgLog("hz120: REVERTED due to stalled frame count", vp1);
+ 1597:             EgLogFlushNow();
+ 1598:         } else if (df >= 9u) {
+ 1599:             g_Intf1Vtotal = newVtotal;
+ 1600:             g_ActiveHz = 120u;
+ 1601:             EgLog("hz120: TRUE 120Hz ACTIVE! vtotal", g_Intf1Vtotal);
+ 1602:             EgLogFlushNow();
+ 1603:         } else {
+ 1604:             g_ActiveHz = 60u;
+ 1605:             EgLog("hz120: stayed at 60Hz (dframe<9), keeping vtotal", g_Intf1Vtotal);
+ 1606:             EgLogFlushNow();
+ 1607:         }
+ 1608:     }
+ 1609:     if (unmapCtl && ctl != NULL) {
+ 1610:         MmUnmapIoSpace((PVOID)ctl, PAGE_SIZE);
+ 1611:     }
+ 1612:     MmUnmapIoSpace((PVOID)dsi0, PAGE_SIZE);
+ 1613:     MmUnmapIoSpace((PVOID)dsi1, PAGE_SIZE);
+ 1614: }
+ 1615: 
+ 1616: // 0x054C: Dynamic 60 Hz <-> 120 Hz hardware DFPS switch for DBY-W09 NT36523 (gated by DfpsEnable).
+ 1617: static BOOLEAN EgIntfSwitchPanelHz(ULONG targetHz)
+ 1618: {
+ 1619:     static const ULONG kDbyCmd120[8] = {
+ 1620:         0x40390002u, 0xFFFF2AFFu,
+ 1621:         0x40390002u, 0xFFFF01FBu,
+ 1622:         0x40390002u, 0xFFFF0D23u,
+ 1623:         0xC0390002u, 0xFFFF10FFu
+ 1624:     };
+ 1625:     static const ULONG kDbyCmd60[8] = {
+ 1626:         0x40390002u, 0xFFFF2AFFu,
+ 1627:         0x40390002u, 0xFFFF01FBu,
+ 1628:         0x40390002u, 0xFFFF0C23u,
+ 1629:         0xC0390002u, 0xFFFF10FFu
+ 1630:     };
+ 1631:     PHYSICAL_ADDRESS dpa0, dpa1, cpa;
+ 1632:     volatile UCHAR *dsi0 = NULL, *dsi1 = NULL, *ctl = NULL;
+ 1633:     BOOLEAN unmapCtl = FALSE, dcsDone = FALSE;
+ 1634:     ULONG newVtotal, vpOld, vpNew, pf1, pf2, pfNew;
+ 1635:     ULONG dsiTot0, dsiTot1, newDsiTot, f0, ln0, f1, ln1, tries, n, flushApplied = 0;
+ 1636: 
+ 1637:     if (g_DbyCrashGuarded || g_Intf1 == NULL || g_Intf2 == NULL ||
+ 1638:         g_Intf1Htotal == 0u || KeGetCurrentIrql() != PASSIVE_LEVEL) {
+ 1639:         return FALSE;
+ 1640:     }
+=== DBY_MDSS_SMMU (D:\workbuddy\2026-11-25-22-04-11\native_build\dby-gpu-v2\kmd\wddm\dbygpu.c L1835-1985) ===
+ 1835: 
+ 1836: static VOID EgSetupMdssSmmuStage1(VOID)
+ 1837: {
+ 1838:     PHYSICAL_ADDRESS pa, lo, hi, bound;
+ 1839:     ULONG idr0, idr1, numSmr, numCb, pgSize, numPage, cbBase;
+ 1840:     ULONG cbUsed[4] = { 0, 0, 0, 0 };
+ 1841:     ULONG mdssSlot = 0xFFFFFFFFu, origS2cr = 0, cbIdx = 0xFFFFFFFFu;
+ 1842:     ULONG i, n, tries, f0, ln0, cbFsr, gfsr;
+ 1843:     LARGE_INTEGER delay;
+ 1844: 
+ 1845:     if (g_DbyCrashGuarded || g_MdssSmmuStage1 != 0) {
+ 1846:         return;
+ 1847:     }
+ 1848:     pa.QuadPart = (LONGLONG)EG_APPS_SMMU_PA;
+ 1849:     g_AppsSmmu = (volatile UCHAR *)MmMapIoSpaceEx(pa, EG_APPS_SMMU_SZ, PAGE_READWRITE | PAGE_NOCACHE);
+ 1850:     if (g_AppsSmmu == NULL) {
+ 1851:         EgLog("msmmu: map failed", 0);
+ 1852:         return;
+ 1853:     }
+ 1854:     idr0 = READ_REGISTER_ULONG((volatile ULONG *)(g_AppsSmmu + 0x020u));
+ 1855:     idr1 = READ_REGISTER_ULONG((volatile ULONG *)(g_AppsSmmu + 0x024u));
+ 1856:     numSmr = idr0 & 0xFFu;
+ 1857:     numCb = idr1 & 0xFFu;
+ 1858:     pgSize = (idr1 & (1u << 31)) ? 0x10000u : 0x1000u;
+ 1859:     numPage = 1u << (((idr1 >> 28) & 7u) + 1u);
+ 1860:     cbBase = numPage * pgSize;
+ 1861:     EgLog("msmmu: idr0 / idr1", ((ULONG64)idr0 << 32) | idr1);
+ 1862:     if (idr0 == 0 || idr0 == 0xFFFFFFFFu || (idr0 & (1u << 30)) == 0 ||
+ 1863:         numSmr == 0 || numSmr > 128u || numCb < 4u || numCb > 128u ||
+ 1864:         cbBase + pgSize > EG_APPS_SMMU_SZ) {
+ 1865:         EgLog("msmmu: unsupported geom", cbBase);
+ 1866:         MmUnmapIoSpace((PVOID)g_AppsSmmu, EG_APPS_SMMU_SZ);
+ 1867:         g_AppsSmmu = NULL;
+ 1868:         return;
+ 1869:     }
+ 1870:     for (i = 0; i < numSmr; i++) {
+ 1871:         ULONG smr = READ_REGISTER_ULONG((volatile ULONG *)(g_AppsSmmu + 0x0800u + 4u * i));
+ 1872:         ULONG s2cr = READ_REGISTER_ULONG((volatile ULONG *)(g_AppsSmmu + 0x0C00u + 4u * i));
+ 1873:         if ((smr & 0x80000000u) != 0) {
+ 1874:             ULONG id = smr & 0x7FFFu;
+ 1875:             ULONG mask = (smr >> 16) & 0x7FFFu;
+ 1876:             if (((s2cr >> 16) & 3u) == 0) {
+ 1877:                 ULONG cb = s2cr & 0xFFu;
+ 1878:                 if (cb < 128u) {
+ 1879:                     cbUsed[cb >> 5] |= (1u << (cb & 31u));
+ 1880:                 }
+ 1881:             }
+ 1882:             if (mdssSlot == 0xFFFFFFFFu &&
+ 1883:                 ((((0x0820u ^ id) & ~(mask | 0x0402u)) == 0) ||
+ 1884:                  (((0x0821u ^ id) & ~(mask | 0x0400u)) == 0))) {
+ 1885:                 mdssSlot = i;
+ 1886:                 origS2cr = s2cr;
+ 1887:                 EgLog("msmmu: found mdss slot / smr", ((ULONG64)i << 32) | smr);
+ 1888:                 EgLog("msmmu:   orig s2cr / cb", ((ULONG64)s2cr << 32) | (s2cr & 0xFFu));
+ 1889:             }
+ 1890:         }
+ 1891:     }
+ 1892:     if (mdssSlot == 0xFFFFFFFFu) {
+ 1893:         EgLog("msmmu: mdss smr not found", 0);
+ 1894:         MmUnmapIoSpace((PVOID)g_AppsSmmu, EG_APPS_SMMU_SZ);
+ 1895:         g_AppsSmmu = NULL;
+ 1896:         return;
+ 1897:     }
+ 1898:     for (i = 1u; i < numCb; i++) {
+ 1899:         ULONG off, sctlr, fsr, cbar, cba2r;
+ 1900:         if ((cbUsed[i >> 5] & (1u << (i & 31u))) != 0) {
+ 1901:             continue;
+ 1902:         }
+ 1903:         if (cbBase + (i + 1u) * pgSize > EG_APPS_SMMU_SZ) {
+ 1904:             break;
+ 1905:         }
+ 1906:         off = cbBase + i * pgSize;
+ 1907:         sctlr = READ_REGISTER_ULONG((volatile ULONG *)(g_AppsSmmu + off + 0x00u));
+ 1908:         fsr = READ_REGISTER_ULONG((volatile ULONG *)(g_AppsSmmu + off + 0x58u));
+ 1909:         cbar = READ_REGISTER_ULONG((volatile ULONG *)(g_AppsSmmu + pgSize + 4u * i));
+ 1910:         cba2r = READ_REGISTER_ULONG((volatile ULONG *)(g_AppsSmmu + pgSize + 0x800u + 4u * i));
+ 1911:         if ((sctlr & 0x61u) == 0 && (fsr & ~0x400u) == 0 && cbar == 0 && cba2r == 0) {
+ 1912:             cbIdx = i;
+ 1913:             break;
+ 1914:         }
+ 1915:     }
+ 1916:     if (cbIdx == 0xFFFFFFFFu) {
+ 1917:         EgLog("msmmu: no free CB found", numCb);
+ 1918:         MmUnmapIoSpace((PVOID)g_AppsSmmu, EG_APPS_SMMU_SZ);
+ 1919:         g_AppsSmmu = NULL;
+ 1920:         return;
+ 1921:     }
+ 1922:     lo.QuadPart = 0x80000000LL;
+ 1923:     hi.QuadPart = 0xFFFFFFFFLL;
+ 1924:     bound.QuadPart = 0;
+ 1925:     g_MdssL1Va = (ULONGLONG *)MmAllocateContiguousMemorySpecifyCache(PAGE_SIZE, lo, hi, bound, MmWriteCombined);
+ 1926:     g_MdssL2Va = (ULONGLONG *)MmAllocateContiguousMemorySpecifyCache(PAGE_SIZE, lo, hi, bound, MmWriteCombined);
+ 1927:     if (g_MdssL1Va == NULL || g_MdssL2Va == NULL) {
+ 1928:         EgLog("msmmu: L1/L2 alloc failed", 0);
+ 1929:         if (g_MdssL1Va) { MmFreeContiguousMemory(g_MdssL1Va); g_MdssL1Va = NULL; }
+ 1930:         if (g_MdssL2Va) { MmFreeContiguousMemory(g_MdssL2Va); g_MdssL2Va = NULL; }
+ 1931:         MmUnmapIoSpace((PVOID)g_AppsSmmu, EG_APPS_SMMU_SZ);
+ 1932:         g_AppsSmmu = NULL;
+ 1933:         return;
+ 1934:     }
+ 1935:     g_MdssL1Pa = (ULONGLONG)MmGetPhysicalAddress(g_MdssL1Va).QuadPart;
+ 1936:     g_MdssL2Pa = (ULONGLONG)MmGetPhysicalAddress(g_MdssL2Va).QuadPart;
+ 1937:     RtlZeroMemory(g_MdssL1Va, PAGE_SIZE);
+ 1938:     RtlZeroMemory(g_MdssL2Va, PAGE_SIZE);
+ 1939:     g_MdssL1Va[0] = 0x00000000ull | EG_MDSS_PTE_L1_BLOCK_NC;
+ 1940:     g_MdssL1Va[1] = g_MdssL2Pa    | 0x3ull;
+ 1941:     g_MdssL1Va[2] = 0x80000000ull | EG_MDSS_PTE_L1_BLOCK_NC;
+ 1942:     g_MdssL1Va[3] = 0xC0000000ull | EG_MDSS_PTE_L1_BLOCK_NC;
+ 1943:     KeMemoryBarrier();
+ 1944: 
+ 1945:     g_MdssSmmuSlot = mdssSlot;
+ 1946:     g_MdssSmmuOrigS2cr = origS2cr;
+ 1947:     g_MdssSmmuCbOff = cbBase + cbIdx * pgSize;
+ 1948:     g_MdssSmmuCbIdx = cbIdx;
+ 1949:     g_MdssSmmuPgSize = pgSize;
+ 1950: 
+ 1951:     // Program our clean Stage-1 CB before switching S2CR
+ 1952:     WRITE_REGISTER_ULONG((volatile ULONG *)(g_AppsSmmu + g_MdssSmmuCbOff + 0x00u), 0);
+ 1953:     WRITE_REGISTER_ULONG((volatile ULONG *)(g_AppsSmmu + g_MdssSmmuCbOff + 0x04u), 0); // 0x054A (D-H10): CB_ACTLR=0 (no speculative prefetch)
+ 1954:     WRITE_REGISTER_ULONG((volatile ULONG *)(g_AppsSmmu + pgSize + 0x800u + 4u * cbIdx), 1u); // CBA2R = AArch64
+ 1955:     WRITE_REGISTER_ULONG((volatile ULONG *)(g_AppsSmmu + pgSize + 4u * cbIdx), 0x0001F300u | (cbIdx & 0xFFu));
+ 1956:     WRITE_REGISTER_ULONG((volatile ULONG *)(g_AppsSmmu + g_MdssSmmuCbOff + 0x10u), EG_MDSS_SMMU_TCR2_36B);
+ 1957:     WRITE_REGISTER_ULONG((volatile ULONG *)(g_AppsSmmu + g_MdssSmmuCbOff + 0x20u), (ULONG)(g_MdssL1Pa & 0xFFFFFFFFull));
+ 1958:     WRITE_REGISTER_ULONG((volatile ULONG *)(g_AppsSmmu + g_MdssSmmuCbOff + 0x24u), (ULONG)(g_MdssL1Pa >> 32));
+ 1959:     WRITE_REGISTER_ULONG((volatile ULONG *)(g_AppsSmmu + g_MdssSmmuCbOff + 0x28u), 0);
+ 1960:     WRITE_REGISTER_ULONG((volatile ULONG *)(g_AppsSmmu + g_MdssSmmuCbOff + 0x2Cu), 0);
+ 1961:     WRITE_REGISTER_ULONG((volatile ULONG *)(g_AppsSmmu + g_MdssSmmuCbOff + 0x30u), EG_MDSS_SMMU_TCR_39B_NC);
+ 1962:     WRITE_REGISTER_ULONG((volatile ULONG *)(g_AppsSmmu + g_MdssSmmuCbOff + 0x34u), 0);
+ 1963:     WRITE_REGISTER_ULONG((volatile ULONG *)(g_AppsSmmu + g_MdssSmmuCbOff + 0x38u), 0x0000FF44u);
+ 1964:     WRITE_REGISTER_ULONG((volatile ULONG *)(g_AppsSmmu + g_MdssSmmuCbOff + 0x3Cu), 0);
+ 1965:     WRITE_REGISTER_ULONG((volatile ULONG *)(g_AppsSmmu + g_MdssSmmuCbOff + 0x58u), 0xFFFFFFFFu);
+ 1966:     EgMdssSmmuTlbiCb();
+ 1967:     WRITE_REGISTER_ULONG((volatile ULONG *)(g_AppsSmmu + g_MdssSmmuCbOff + 0x00u), EG_MDSS_SMMU_SCTLR_S1);
+ 1968:     KeMemoryBarrier();
+ 1969: 
+ 1970:     // Wait for VBlank (zero SSPP DMA in flight) before atomically switching S2CR[mdssSlot]
+ 1971:     for (tries = 0; tries < 250; tries++) {
+ 1972:         EgIntf1ReadPos(&f0, &ln0);
+ 1973:         if (ln0 >= g_Intf1Vend + 20u && ln0 + 50u < g_Intf1Vtotal) {
+ 1974:             break;
+ 1975:         }
+ 1976:         KeStallExecutionProcessor(100);
+ 1977:     }
+ 1978:     WRITE_REGISTER_ULONG((volatile ULONG *)(g_AppsSmmu + 0x0C00u + 4u * mdssSlot), cbIdx);
+ 1979:     KeMemoryBarrier();
+ 1980:     WRITE_REGISTER_ULONG((volatile ULONG *)(g_AppsSmmu + 0x007Cu), 0);  // TLBIALLNSNH
+ 1981:     WRITE_REGISTER_ULONG((volatile ULONG *)(g_AppsSmmu + 0x0070u), 0);  // TLBGSYNC
+ 1982:     for (n = 0; n < 100000u; n++) {
+ 1983:         if ((READ_REGISTER_ULONG((volatile ULONG *)(g_AppsSmmu + 0x0074u)) & 1u) == 0) {
+ 1984:             break;
+ 1985:         }
+=== DBY_BACKLIGHT (D:\workbuddy\2026-11-25-22-04-11\native_build\dby-gpu-v2\kmd\wddm\dbygpu.c L9000-9115) ===
+ 9000: 
+ 9001: // 0x054C: Native Windows Brightness DDI backed by \DosDevices\DbyBacklight IOCTLs
+ 9002: // (matching 6S Pro disp.c DXGK_BRIGHTNESS_INTERFACE_2 + DXGK_BRIGHTNESS_INTERFACE parity).
+ 9003: #define EG_IOCTL_DBYBL_GET_INFO     0x00222000u
+ 9004: #define EG_IOCTL_DBYBL_SET_PERCENT  0x00222004u
+ 9005: #define EG_IOCTL_DBYBL_SET_POWER    0x00222008u
+ 9006: 
+ 9007: typedef struct _EG_DBYBL_INFO {
+ 9008:     ULONG ChipAddr;
+ 9009:     ULONG ChipType;
+ 9010:     ULONG MaxLevel;
+ 9011:     ULONG MinLevel;
+ 9012:     ULONG CurLevel;
+ 9013:     ULONG Percent;
+ 9014:     ULONG BlOff;
+ 9015:     ULONG RawCtrl;
+ 9016: } EG_DBYBL_INFO;
+ 9017: 
+ 9018: static const GUID EG_GUID_BRIGHTNESS_1 = {
+ 9019:     0xF5019D6Au, 0xA8E4u, 0x4412u, { 0xB1u, 0x02u, 0x40u, 0xD4u, 0x84u, 0x8Au, 0x2Du, 0x4Fu }
+ 9020: };
+ 9021: static const GUID EG_GUID_BRIGHTNESS_2 = {
+ 9022:     0x148A3C98u, 0x0ECDu, 0x465Au, { 0xB6u, 0x34u, 0xB0u, 0x5Fu, 0x19u, 0x5Fu, 0x77u, 0x39u }
+ 9023: };
+ 9024: 
+ 9025: static BOOLEAN EgBlSendIoctl(ULONG ioctl, PVOID inBuf, ULONG inLen, PVOID outBuf, ULONG outLen)
+ 9026: {
+ 9027:     UNICODE_STRING devName = RTL_CONSTANT_STRING(L"\\DosDevices\\DbyBacklight");
+ 9028:     OBJECT_ATTRIBUTES oa;
+ 9029:     IO_STATUS_BLOCK iosb;
+ 9030:     HANDLE hFile = NULL;
+ 9031:     NTSTATUS st;
+ 9032: 
+ 9033:     if (KeGetCurrentIrql() != PASSIVE_LEVEL) {
+ 9034:         return FALSE;
+ 9035:     }
+ 9036:     InitializeObjectAttributes(&oa, &devName, OBJ_KERNEL_HANDLE | OBJ_CASE_INSENSITIVE, NULL, NULL);
+ 9037:     st = ZwCreateFile(&hFile, GENERIC_READ | GENERIC_WRITE, &oa, &iosb, NULL,
+ 9038:                       FILE_ATTRIBUTE_NORMAL, FILE_SHARE_READ | FILE_SHARE_WRITE,
+ 9039:                       FILE_OPEN, FILE_SYNCHRONOUS_IO_NONALERT, NULL, 0);
+ 9040:     if (!NT_SUCCESS(st) || hFile == NULL) {
+ 9041:         return FALSE;
+ 9042:     }
+ 9043:     st = ZwDeviceIoControlFile(hFile, NULL, NULL, NULL, &iosb, ioctl, inBuf, inLen, outBuf, outLen);
+ 9044:     ZwClose(hFile);
+ 9045:     return NT_SUCCESS(st);
+ 9046: }
+ 9047: 
+ 9048: static VOID EgBlSetPower(ULONG on)
+ 9049: {
+ 9050:     if (g_NativeBrightness == 0u || KeGetCurrentIrql() != PASSIVE_LEVEL) {
+ 9051:         return;
+ 9052:     }
+ 9053:     (VOID)EgBlSendIoctl(EG_IOCTL_DBYBL_SET_POWER, &on, sizeof(on), NULL, 0);
+ 9054:     if (on != 0u) {
+ 9055:         ULONG pct = (ULONG)InterlockedCompareExchange(&g_BrightnessPct, 0, 0);
+ 9056:         if (pct <= 100u) {
+ 9057:             (VOID)EgBlSendIoctl(EG_IOCTL_DBYBL_SET_PERCENT, &pct, sizeof(pct), NULL, 0);
+ 9058:         }
+ 9059:     }
+ 9060: }
+ 9061: 
+ 9062: /* 0x0553: Console display power state callback (GUID_CONSOLE_DISPLAY_STATE). */
+ 9063: static NTSTATUS EgConsoleDisplayCb(LPCGUID SettingGuid, PVOID Value, ULONG ValueLength, PVOID Context)
+ 9064: {
+ 9065:     EG_ADAPTER *a = (EG_ADAPTER *)Context;
+ 9066:     ULONG st;
+ 9067: 
+ 9068:     UNREFERENCED_PARAMETER(SettingGuid);
+ 9069:     if (a == NULL || Value == NULL || ValueLength < sizeof(ULONG) || !a->Started) {
+ 9070:         return STATUS_SUCCESS;
+ 9071:     }
+ 9072:     st = *(const ULONG *)Value;
+ 9073:     EgLog("power: console display state", st);
+ 9074:     if (st == 0u) {
+ 9075:         InterlockedExchange(&g_DisplayBlank, 1);
+ 9076:         EgBlSetPower(0u);
+ 9077:         if (!DbyDpIsStreamActive()) {
+ 9078:             GmuDcvsSetSuspended(TRUE);
+ 9079:         }
+ 9080:     } else {
+ 9081:         GmuDcvsSetSuspended(FALSE);
+ 9082:         if (InterlockedCompareExchange(&a->Tgt0Detached, 0, 0) == 0 &&
+ 9083:             InterlockedCompareExchange(&a->Visible, 0, 0) != 0) {
+ 9084:             InterlockedExchange(&g_DisplayBlank, 0);
+ 9085:             EgBlSetPower(1u);
+ 9086:             if (a->Display && KeGetCurrentIrql() <= DISPATCH_LEVEL) {
+ 9087:                 KeSetEvent(&a->DisplayWake, 0, FALSE);
+ 9088:             }
+ 9089:         }
+ 9090:     }
+ 9091:     return STATUS_SUCCESS;
+ 9092: }
+ 9093: 
+ 9094: static VOID EgBlSyncInitialPct(VOID)
+ 9095: {
+ 9096:     EG_DBYBL_INFO info;
+ 9097:     if (InterlockedCompareExchange(&g_BrightnessSynced, 1, 0) != 0) {
+ 9098:         return;
+ 9099:     }
+ 9100:     RtlZeroMemory(&info, sizeof(info));
+ 9101:     if (EgBlSendIoctl(EG_IOCTL_DBYBL_GET_INFO, NULL, 0, &info, sizeof(info)) && info.Percent <= 100u) {
+ 9102:         InterlockedExchange(&g_BrightnessPct, (LONG)info.Percent);
+ 9103:         EgLog("disp: DbyBacklight initial pct", info.Percent);
+ 9104:     }
+ 9105: }
+ 9106: 
+ 9107: static VOID APIENTRY EgBrightnessRef(PVOID Context)   { UNREFERENCED_PARAMETER(Context); }
+ 9108: static VOID APIENTRY EgBrightnessDeref(PVOID Context) { UNREFERENCED_PARAMETER(Context); }
+ 9109: 
+ 9110: static NTSTATUS APIENTRY EgGetPossibleBrightness(PVOID Context, ULONG BufferSize, PUCHAR LevelCount, PUCHAR BrightnessLevels)
+ 9111: {
+ 9112:     ULONG i;
+ 9113:     UNREFERENCED_PARAMETER(Context);
+ 9114:     if (LevelCount == NULL || BrightnessLevels == NULL || BufferSize < 101u) {
+ 9115:         return STATUS_INVALID_PARAMETER;
+=== DBY_IRQ_BRIDGE (D:\workbuddy\2026-11-25-22-04-11\native_build\dby-gpu-v2\kmd\wddm\dbygpu.c L8375-8445) ===
+ 8375:     DbyBltPoolInit();
+ 8376:     *ctx = a;
+ 8377:     return STATUS_SUCCESS;
+ 8378: }
+ 8379: 
+ 8380: static VOID EgExtIrqNotifyCallback(PVOID Context, PVOID Arg1, PVOID Arg2)
+ 8381: {
+ 8382:     EG_ADAPTER *a = (EG_ADAPTER *)Context;
+ 8383:     UNREFERENCED_PARAMETER(Arg1);
+ 8384:     UNREFERENCED_PARAMETER(Arg2);
+ 8385:     if (a != NULL && a->Started) {
+ 8386:         a->Hw.HasIrq = TRUE;
+ 8387:         a->Hw.IrqArmed = FALSE;             // 0x0548 (S-C4): ISR masked 0x0038=0 (one-shot)
+ 8388:         InterlockedIncrement(&a->Hw.IrqCount);
+ 8389:         KeSetEvent(&a->WorkEvent, IO_NO_INCREMENT, FALSE);
+ 8390:     }
+ 8391: }
+ 8392: 
+ 8393: static VOID EgExtIrqCtrlCallback(PVOID Context, PVOID Arg1, PVOID Arg2)
+ 8394: {
+ 8395:     EG_ADAPTER *a = (EG_ADAPTER *)Context;
+ 8396:     ULONG_PTR cmd = (ULONG_PTR)Arg1;
+ 8397:     UNREFERENCED_PARAMETER(Arg2);
+ 8398:     if (a != NULL && cmd == 2u) {
+ 8399:         a->Hw.HasIrq = TRUE;
+ 8400:         EgLog("start: external GSIV 332 irq bridge online", 1);
+ 8401:     }
+ 8402: }
+ 8403: 
+ 8404: static VOID EgIrqBridgeDisarm(EG_ADAPTER *a)
+ 8405: {
+ 8406:     if (a == NULL) {
+ 8407:         return;
+ 8408:     }
+ 8409:     if (a->Hw.IrqArmed && a->Hw.Gpu != NULL) {
+ 8410:         EgGpuWrite(&a->Hw, EG_RBBM_INT_0_MASK, 0u);
+ 8411:         a->Hw.IrqArmed = FALSE;
+ 8412:     }
+ 8413:     if (a->Hw.IrqCtrlCb != NULL) {
+ 8414:         ExNotifyCallback(a->Hw.IrqCtrlCb, (PVOID)(ULONG_PTR)0u, NULL);
+ 8415:     }
+ 8416: }
+ 8417: 
+ 8418: static VOID EgDpHpdCallback(PVOID ctx, BOOLEAN connected)
+ 8419: {
+ 8420:     EG_ADAPTER *a = (EG_ADAPTER *)ctx;
+ 8421:     DXGK_CHILD_STATUS cs;
+ 8422:     if (a == NULL || !a->Started || a->Dxgk.DxgkCbIndicateChildStatus == NULL) {
+ 8423:         return;
+ 8424:     }
+ 8425:     RtlZeroMemory(&cs, sizeof(cs));
+ 8426:     cs.Type = StatusConnection;
+ 8427:     cs.ChildUid = 1u;
+ 8428:     cs.HotPlug.Connected = connected;
+ 8429:     (VOID)a->Dxgk.DxgkCbIndicateChildStatus(a->Dxgk.DeviceHandle, &cs);
+ 8430:     EgLog("dp: HPD indicated to dxgkrnl", connected ? 1u : 0u);
+ 8431: }
+ 8432: 
+ 8433: static const GUID EG_GUID_CONSOLE_DISPLAY_STATE = {
+ 8434:     0x6FE69556u, 0x704Au, 0x47A0u, { 0x8Fu, 0x24u, 0xC2u, 0x8Du, 0x93u, 0x6Fu, 0xDAu, 0x47u }
+ 8435: };
+ 8436: static NTSTATUS EgConsoleDisplayCb(LPCGUID SettingGuid, PVOID Value, ULONG ValueLength, PVOID Context);
+ 8437: 
+ 8438: static NTSTATUS APIENTRY EgStartDevice(PVOID ctx, PDXGK_START_INFO start, PDXGKRNL_INTERFACE dxgk,
+ 8439:                                        PULONG sources, PULONG children)
+ 8440: {
+ 8441:     EG_TRACE("ddi StartDevice");
+ 8442:     EG_ADAPTER *a = (EG_ADAPTER *)ctx;
+ 8443:     DXGK_DEVICE_INFO info;
+ 8444: 
+ 8445:     NTSTATUS st;
+=== DDI_START_IRQ (D:\workbuddy\2026-11-25-22-04-11\native_build\dby-gpu-v2\ref\Adreno740-KMD\src\ddi.c L230-375) ===
+  230:     ZwClose(hKey);
+  231: }
+  232: 
+  233: static NTSTATUS TgAddDevice(const PDEVICE_OBJECT Pdo, PVOID *Ctx)
+  234: {
+  235:     A740_ADAPTER *a = (A740_ADAPTER *)ExAllocatePool2(POOL_FLAG_NON_PAGED, sizeof(*a), A740_POOL_TAG);
+  236: 
+  237:     if (a == NULL) {
+  238:         return STATUS_NO_MEMORY;
+  239:     }
+  240:     a->Pdo = Pdo;
+  241:     *Ctx = a;
+  242:     LogPrint("AddDevice pdo=%p\n", Pdo);
+  243:     TgMigrateLegacyUmdRegistry(Pdo);
+  244:     return STATUS_SUCCESS;
+  245: }
+  246: 
+  247: static NTSTATUS TgStartDevice(const PVOID Ctx, PDXGK_START_INFO StartInfo, PDXGKRNL_INTERFACE Dxgk,
+  248:                               PULONG NumSources, PULONG NumChildren)
+  249: {
+  250:     A740_ADAPTER *a = (A740_ADAPTER *)Ctx;
+  251:     NTSTATUS st;
+  252: 
+  253:     UNREFERENCED_PARAMETER(StartInfo);
+  254:     MsmEnsureStarted();
+  255:     RtlCopyMemory(&a->Dxgk, Dxgk, sizeof(a->Dxgk));
+  256:     HwBindInterruptLock(&a->Dxgk);
+  257:     if (!g_GartLockInit) {
+  258:         KeInitializeMutex(&g_GartLock, 0);
+  259:         g_GartLockInit = TRUE;
+  260:     }
+  261:     if (g_Gart == NULL) {
+  262:         g_Gart = (PPFN_NUMBER)ExAllocatePool2(POOL_FLAG_NON_PAGED, (SIZE_T)GART_PAGES * sizeof(PFN_NUMBER), A740_POOL_TAG);
+  263:     }
+  264:     st = EngStart(FenceDone, a);
+  265:     if (!NT_SUCCESS(st)) {
+  266:         LogPrint("StartDevice: EngStart failed %08x\n", st);
+  267:         return st;
+  268:     }
+  269:     st = DispStart(&a->Dxgk);
+  270:     if (!NT_SUCCESS(st)) {
+  271:         LogPrint("StartDevice: DispStart failed %08x (falling back to NumSources=0)\n", st);
+  272:         *NumSources = 0;
+  273:         *NumChildren = 0;
+  274:     } else {
+  275:         *NumSources = 2;
+  276:         *NumChildren = 2;
+  277:     }
+  278:     a->Started = TRUE;
+  279:     LogPrint("StartDevice: Adreno 740 WDDM 2.7 Full Display+3D GpuMmu adapter ready (NumSources=%u NumChildren=%u)\n",
+  280:              *NumSources, *NumChildren);
+  281:     LogFlush();
+  282:     return STATUS_SUCCESS;
+  283: }
+  284: 
+  285: static NTSTATUS TgStopDevice(const PVOID Ctx)
+  286: {
+  287:     A740_ADAPTER *a = (A740_ADAPTER *)Ctx;
+  288: 
+  289:     LogPrint("StopDevice\n");
+  290:     if (a != NULL) {
+  291:         a->Started = FALSE;
+  292:     }
+  293:     HwBindInterruptLock(NULL);
+  294:     DispStop();
+  295:     EngStop();
+  296:     HwHaltForCleanup();
+  297:     MsmCleanup();
+  298:     TgContigPoolCleanup();
+  299:     HwStop();
+  300:     if (g_GartLockInit) {
+  301:         KeWaitForSingleObject(&g_GartLock, Executive, KernelMode, FALSE, NULL);
+  302:         if (g_Gart != NULL) {
+  303:             ExFreePoolWithTag(g_Gart, A740_POOL_TAG);
+  304:             g_Gart = NULL;
+  305:         }
+  306:         KeReleaseMutex(&g_GartLock, FALSE);
+  307:     }
+  308:     return STATUS_SUCCESS;
+  309: }
+  310: 
+  311: static NTSTATUS TgRemoveDevice(const PVOID Ctx)
+  312: {
+  313:     LogPrint("RemoveDevice\n");
+  314:     if (Ctx != NULL) {
+  315:         ExFreePoolWithTag(Ctx, A740_POOL_TAG);
+  316:     }
+  317:     return STATUS_SUCCESS;
+  318: }
+  319: 
+  320: static NTSTATUS TgDispatchIoRequest(const PVOID Ctx, ULONG Src, PVIDEO_REQUEST_PACKET Vrp)
+  321: {
+  322:     UNREFERENCED_PARAMETER(Ctx);
+  323:     UNREFERENCED_PARAMETER(Src);
+  324:     UNREFERENCED_PARAMETER(Vrp);
+  325:     return STATUS_NOT_SUPPORTED;
+  326: }
+  327: 
+  328: static BOOLEAN TgInterruptRoutine(const PVOID Ctx, ULONG Msg)
+  329: {
+  330:     A740_ADAPTER *a = (A740_ADAPTER *)Ctx;
+  331:     BOOLEAN queueDpc = FALSE;
+  332:     UNREFERENCED_PARAMETER(Msg);
+  333:     if (HwIsr(&queueDpc)) {
+  334:         if (queueDpc && a != NULL && a->Started && a->Dxgk.DxgkCbQueueDpc != NULL) {
+  335:             a->Dxgk.DxgkCbQueueDpc(a->Dxgk.DeviceHandle);
+  336:         }
+  337:         return TRUE;
+  338:     }
+  339:     return FALSE;
+  340: }
+  341: 
+  342: static VOID TgDpcRoutine(const PVOID Ctx)
+  343: {
+  344:     A740_ADAPTER *a = (A740_ADAPTER *)Ctx;
+  345:     HwDpc();
+  346:     if (a != NULL && a->Started) {
+  347:         a->Dxgk.DxgkCbNotifyDpc(a->Dxgk.DeviceHandle);
+  348:     }
+  349: }
+  350: 
+  351: static NTSTATUS TgSetPowerState(const PVOID Ctx, ULONG Uid, DEVICE_POWER_STATE Ps, POWER_ACTION Action)
+  352: {
+  353:     UNREFERENCED_PARAMETER(Ctx);
+  354:     UNREFERENCED_PARAMETER(Action);
+  355:     return DispSetPowerState(Uid, Ps);
+  356: }
+  357: 
+  358: static VOID TgResetDevice(const PVOID Ctx)
+  359: {
+  360:     UNREFERENCED_PARAMETER(Ctx);
+  361: }
+  362: 
+  363: static VOID TgUnload(VOID)
+  364: {
+  365:     LogPrint("DriverUnload\n");
+  366:     HwBindInterruptLock(NULL);
+  367:     DispStop();
+  368:     EngStop();
+  369:     HwHaltForCleanup();
+  370:     MsmCleanup();
+  371:     TgContigPoolCleanup();
+  372:     HwStop();
+  373:     KeFlushQueuedDpcs();
+  374:     LogClose();
+  375: }
+=== MSM_GETPARAM (D:\workbuddy\2026-11-25-22-04-11\native_build\dby-gpu-v2\ref\Adreno740-KMD\src\msm.c L4135-4200) ===
+ 4135:         KeSetEvent(&g_SyncEvent, IO_NO_INCREMENT, FALSE);
+ 4136:         KeReleaseMutex(&g_SyncLock, FALSE);
+ 4137:     }
+ 4138:     return st;
+ 4139: }
+ 4140: 
+ 4141: static NTSTATUS GetParam(struct drm_msm_param *A)
+ 4142: {
+ 4143:     switch (A->param) {
+ 4144:     case MSM_PARAM_GPU_ID:           A->value = A740_GPU_ID; break;
+ 4145:     case MSM_PARAM_GMEM_SIZE:        A->value = A740_GMEM_SIZE; break;
+ 4146:     case MSM_PARAM_CHIP_ID:          A->value = A740_CHIP_ID; break;
+ 4147:     case MSM_PARAM_MAX_FREQ:         A->value = A740_MAX_FREQ_HZ; break;
+ 4148:     case MSM_PARAM_TIMESTAMP:        A->value = HwTimestamp(); break;
+ 4149:     case MSM_PARAM_GMEM_BASE:        A->value = A740_GMEM_BASE; break;
+ 4150:     case MSM_PARAM_PRIORITIES:       A->value = A740_NR_RINGS; break;
+ 4151:     case MSM_PARAM_PP_PGTABLE:       A->value = HwSplitPagetables() ? 1ULL : 0ULL; break;
+ 4152:     case MSM_PARAM_FAULTS:           A->value = HwFaultCount(); break;
+ 4153:     case MSM_PARAM_SUSPENDS:         A->value = HwSuspendCount(); break;
+ 4154:     case MSM_PARAM_VA_START:         A->value = A740_VA_USER_START; break;
+ 4155:     case MSM_PARAM_VA_SIZE:          A->value = HwUserVaEnd() - A740_VA_USER_START; break;
+ 4156:     case MSM_PARAM_HIGHEST_BANK_BIT: A->value = A740_HBB; break;
+ 4157:     case MSM_PARAM_RAYTRACING:       A->value = 1ULL; break;
+ 4158:     case MSM_PARAM_UBWC_SWIZZLE:     A->value = 0x6ULL; break;
+ 4159:     case MSM_PARAM_MACROTILE_MODE:   A->value = 1ULL; break;
+ 4160:     case MSM_PARAM_UCHE_TRAP_BASE:   A->value = A740_UCHE_TRAP; break;
+ 4161:     case MSM_PARAM_VM_BIND:          A->value = HwPrrSupported() ? (HwPrrHwActive() ? 2ULL : 1ULL) : 0ULL; break;
+ 4162:     default:
+ 4163:         return STATUS_NOT_SUPPORTED;
+ 4164:     }
+ 4165:     return STATUS_SUCCESS;
+ 4166: }
+ 4167: 
+ 4168: static ULONG ComputeWaitMs(const struct drm_msm_timespec *Ts)
+ 4169: {
+ 4170:     LARGE_INTEGER freq, now;
+ 4171:     LONGLONG nowSec, nowNsec, dSec, dNs;
+ 4172: 
+ 4173:     if (Ts->tv_sec == 0 && Ts->tv_nsec == 0) {
+ 4174:         return 5000u;
+ 4175:     }
+ 4176:     if (Ts->tv_sec < 0) {
+ 4177:         return 0u;
+ 4178:     }
+ 4179:     freq.QuadPart = 0;
+ 4180:     now = KeQueryPerformanceCounter(&freq);
+ 4181:     if (freq.QuadPart <= 0) {
+ 4182:         return 5000u;
+ 4183:     }
+ 4184:     nowSec = now.QuadPart / freq.QuadPart;
+ 4185:     nowNsec = ((now.QuadPart % freq.QuadPart) * 1000000000LL) / freq.QuadPart;
+ 4186:     dSec = Ts->tv_sec - nowSec;
+ 4187:     if (dSec > 10LL) {
+ 4188:         return 5000u;
+ 4189:     }
+ 4190:     if (dSec < -10LL) {
+ 4191:         return 0u;
+ 4192:     }
+ 4193:     dNs = dSec * 1000000000LL + (Ts->tv_nsec - nowNsec);
+ 4194:     if (dNs <= 0) {
+ 4195:         return 0u;
+ 4196:     }
+ 4197:     {
+ 4198:         ULONGLONG ms = (ULONGLONG)(dNs + 999999LL) / 1000000ULL;
+ 4199:         return (ULONG)(ms > 5000ULL ? 5000ULL : ms);
+ 4200:     }
+=== SMC_ARM64_S (D:\workbuddy\2026-11-25-22-04-11\native_build\dby-gpu-v2\ref\Adreno740-KMD\src\smc_arm64.S L1-60) ===
+    1: /* ARM64 SMCCC primitive for Adreno 740 KMD (Clang/LLVM ARM64 COFF) */
+    2: /* VOID A740SmcCall(ULONGLONG Regs[8]) */
+    3: 
+    4:     .text
+    5:     .align 4
+    6:     .global A740SmcCall
+    7: A740SmcCall:
+    8:     stp     x19, lr, [sp, #-16]!
+    9:     mov     x19, x0
+   10:     ldp     x0, x1, [x19, #0]
+   11:     ldp     x2, x3, [x19, #16]
+   12:     ldp     x4, x5, [x19, #32]
+   13:     ldp     x6, x7, [x19, #48]
+   14:     smc     #0
+   15:     stp     x0, x1, [x19, #0]
+   16:     stp     x2, x3, [x19, #16]
+   17:     stp     x4, x5, [x19, #32]
+   18:     stp     x6, x7, [x19, #48]
+   19:     ldp     x19, lr, [sp], #16
+   20:     ret
+=== DBY_SMC_ASM (D:\workbuddy\2026-11-25-22-04-11\native_build\dby-gpu-v2\kmd\hw_a650\smc.asm L1-60) ===
+    1:     AREA |.text|, CODE, READONLY
+    2:     EXPORT ElishSmc
+    3: ElishSmc PROC
+    4:     stp x19, x20, [sp, #-16]!
+    5:     mov x19, x0
+    6:     ldp x0, x1, [x19, #0]
+    7:     ldp x2, x3, [x19, #16]
+    8:     ldp x4, x5, [x19, #32]
+    9:     ldr x6,     [x19, #48]
+   10:     smc #0
+   11:     stp x0, x1, [x19, #0]
+   12:     stp x2, x3, [x19, #16]
+   13:     stp x4, x5, [x19, #32]
+   14:     str x6,     [x19, #48]
+   15:     ldp x19, x20, [sp], #16
+   16:     ret
+   17:     ENDP
+   18:     END
+=== TEST HEADERS ===
+--- test_disp_flip_sync_host.c ---
+#include <assert.h>
+#include <stdio.h>
+#include <stdint.h>
+#include "../src/disp_flip_sync.h"
+
+static void test_dpu_latch_confirmation(void) {
+    const uint32_t mask = 0x3u; /* VIG0 + VIG1 */
+
+    /* Early software VSync before real VBlank: CTL_FLUSH still armed AND frame counter unchanged -> NOT latched */
+    assert(a740_dpu_is_flip_latched(mask, mask, 100u, 100u, 1) == 0);
+
+    /* Real VBlank occurred: CTL_FLUSH self-cleared by hardware -> LATCHED */
+--- test_disp_mpo_host.c ---
+/*
+ * test_disp_mpo_host.c - Exhaustive ASan+UBSan Host Unit Tests for SM8550 DPU 9.0
+ *                        Multi-Plane Overlay (MPO3) & Dual-LM Source-Split Engine
+ *
+ * Verifies exact Linux mainline dpu1 register encodings (dpu_9_0_sm8550.h,
+ * dpu_hw_ctl.c, dpu_hw_lm.c, dpu_hw_sspp.c, dpu_hw_util.c, dpu_crtc.c) and
+ * WDDM 2.7 MPO3 + Independent Flip (iFlip) semantics across all edge cases.
+ */
+#include <stdio.h>
+#include <stdlib.h>
+#include <stdint.h>
+#include <string.h>
+--- test_disp_rotate_host.c ---
+/*
+ * Host unit test (ASan + UBSan) for WDDM 2.7 display rotation helpers & 32x32 tiled rotator.
+ */
+#include <assert.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include "../src/disp_rotate.h"
+
+static uint32_t g_tile[32][32];
+--- test_dp_linux1to1_host.c ---
+/*
+ * test_dp_linux1to1_host.c - Exhaustive Host ASan+UBSan Verification Suite
+ * for SM8550 1:1 Linux-Mainline DisplayPort Video Output (Adreno740-KMD).
+ *
+ * Compiled directly with src/dp.c (which pulls in src/dp_hw_core.c).
+ *
+ * Tests:
+ *   1. Alt-Mode IPC 32-bit packed encode/decode round-trip & pin mapping
+ *   2. Parade PS5169 Retimer I2C write sequences (USB/DP4/DP2 x Norm/Flip x HPD)
+ *   3. QMP Combo DP PHY v6 init, orientation, RBR/HBR/HBR2/HBR3 PLLs, swing/pre-emph
+ *   4. DISP_CC DP0 clocks (AUX=0x8058, LINK=0x8040, PIXEL0=0x8050 M/N/D math)
+ *   5. Mock DP 1.4 Sink AUX engine: DEFER retry, DPCD, 256B EDID+CTA-861,
+--- test_eng_blt_fast_host.c ---
+/*
+ * Host regression & ARM64 NEON bit-exactness test for Adreno740 KMD EngThread Blt
+ * (Issue #26: FlClash legacy Blt-model swapchain ~2 FPS desktop stutter).
+ *
+ * Compiles and executes the exact src/eng_blt_fast.h ARM64 NEON 64-byte burst assembly
+ * under ASan+UBSan and verifies:
+ *   1. All 4 (SwapRb, ForceOpaque) modes across widths 0..1024 + FlClash 2523 px
+ *      and all 16 combinations of (src_misalign_px in 0..3, dst_misalign_px in 0..3)
+ *      with canary guard bytes before and after Dst (catches 1-byte over/underwrite).
+ *   2. Exact 4-band parallel row partitioning across heights 0..2032 (including 1725)
+ *      with non-zero top offsets: every row covered strictly once, zero gaps/overlaps.
+ *   3. Multi-threaded pthread simulation of 4 parallel bands on a 2523x1725 frame.
+--- test_eng_fence_order_host.c ---
+/*
+ * Host regression test for WDDM per-node FIFO fence ordering, preemption queue
+ * purging, and monotonic completion guard (prevents BugCheck 0x119(1)).
+ */
+#include <assert.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+
+#define NUM_NODES 3u
+#define MAX_ITEMS 64u
+
+--- test_hw_teardown_rundown_host.c ---
+/*
+ * Host multi-threaded ASan+UBSan regression test for HwStopLockedEx() /
+ * HwStartLocked() rundown protection (g_HwMemRundown) against concurrent
+ * PASSIVE_LEVEL and non-DPC DISPATCH_LEVEL readers (HwIsFenceDone,
+ * HwCompletedFence, HwWakeFenceWaiters, HwTimestamp, HwReadGpuBusyCycles).
+ *
+ * Verifies:
+ *   1. Pre-start rundown rejects all reader acquisitions safely.
+ *   2. Double-stop and failed-start (unarmed) teardown never deadlock or double-wait.
+ *   3. 4 concurrent reader threads hammering fence/memptrs/GMU reads across
+ *      1,000 rapid stop/free/realloc/start recovery cycles complete with
+ *      ZERO use-after-free, ZERO NULL-dereference, and ZERO ASan/UBSan findings.
+--- test_mainline_perf_host.c ---
+#include <assert.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include "../src/a740_sched.h"
+#include "../mdp_scanout.h"
+
+/* Minimal doubly-linked list matching Windows LIST_ENTRY for ASan/UBSan verification */
+typedef struct _HLIST {
+    struct _HLIST *Flink;
+    struct _HLIST *Blink;
+--- test_msm_present_host.c ---
+#include <assert.h>
+#include <stddef.h>
+#include <stdio.h>
+#include "../src/msm_validate.h"
+#include "../src/msm_present.h"
+#include "../src/disp_flip_sync.h"
+
+static __u64 clock100ns, physicalUntil, consumerUntil;
+static unsigned sleeps, samples;
+static int lost, recycled, vsync;
+static __u64 eventAt;
+
+=== FW PATHS IN HW_A650 ===
+gmu_boot.c:87: GmuWrite(rscc, RSCC_SEQ_MEM_0_DRV0 + R(0), RSCC_SEQ_MEM_A650_0);
+gmu_boot.c:88: GmuWrite(rscc, RSCC_SEQ_MEM_0_DRV0 + R(1), RSCC_SEQ_MEM_A650_1);
+gmu_boot.c:89: GmuWrite(rscc, RSCC_SEQ_MEM_0_DRV0 + R(2), RSCC_SEQ_MEM_A650_2);
+gmu_boot.c:90: GmuWrite(rscc, RSCC_SEQ_MEM_0_DRV0 + R(3), RSCC_SEQ_MEM_A650_3);
+gmu_boot.c:91: GmuWrite(rscc, RSCC_SEQ_MEM_0_DRV0 + R(4), RSCC_SEQ_MEM_A650_4);
+gmu_fw.c:1: // elish: parser for the Adreno 650 GMU firmware image (a650_gmu.bin), after Linux v6.6
+gmu_hfi.c:439: // Linux a650_build_bw_table: one "off" entry, no bus scaling yet.
+gmu_hfi.c:745: #define A650_DEVFREQ_POLL_MS          20ULL
+gmu_hfi.c:746: #define A650_DFSO_UPTHRESHOLD         28ULL
+gmu_hfi.c:747: #define A650_DFSO_DOWNDIFFERENTIAL    10ULL
+gmu_hfi.c:868: if (elapsedUs >= A650_DEVFREQ_POLL_MS * 1000ULL) {
+gmu_hfi.c:879: if (busyUs * 100ULL > elapsedUs * A650_DFSO_UPTHRESHOLD) {
+gmu_hfi.c:881: } else if (busyUs * 100ULL > elapsedUs * (A650_DFSO_UPTHRESHOLD - A650_DFSO_DOWNDIFFERENTIAL)) {
+gmu_hfi.c:885: desiredKhz = (b * 100ULL) / (A650_DFSO_UPTHRESHOLD - (A650_DFSO_DOWNDIFFERENTIAL / 2ULL));
+gmu_run.c:4: // whether it worked or not: the SMMU stream goes back to 0 and the memory is freed.
+gmu_run.c:14: #include "gpu_smmu.h"
+gmu_run.c:46: GMU_CONTEXT *gmu, GPU_SMMU_CONTEXT *smmu, ULONG steps, ULONG phase)
+gmu_run.c:52: UNREFERENCED_PARAMETER(smmu);
+gmu_run.c:88: fsr = GpuSmmuReadFsr(smmu);
+gmu_run.c:90: log(logContext, "mon smmu cb fsr", fsr);
+gmu_run.c:91: log(logContext, "mon smmu cb far lo", GpuSmmuReadFarLo(smmu));
+gmu_run.c:105: // One hardware translation: logs the GMU address, the PAR the SMMU returned (low and high
+gmu_run.c:112: GPU_SMMU_CONTEXT *Smmu;
+gmu_run.c:118: static VOID GmuRunPollSmmu(PVOID context)
+gmu_run.c:121: ULONG fsr = GpuSmmuReadFsr(poll->Smmu);
+gmu_run.c:122: ULONG far = GpuSmmuReadFarLo(poll->Smmu);
+gmu_run.c:123: ULONG fsynr0 = GpuSmmuReadFsynr0(poll->Smmu);
+gmu_run.c:138: GPU_SMMU_CONTEXT *smmu, ULONG gmuAddress, PVOID virt)
+gmu_run.c:140: ULONGLONG par = GpuSmmuTranslate(smmu, gmuAddress);
+gmu_run.c:185: #define GMU_ICACHE_SIZE     (0x1000000u - 0x4000u)      // 16 MB - 16 KB
+gmu_run.c:195: #define GMU_TABLE_SIZE      0x20000u                    // 128 KB, generous
+gmu_run.c:273: static BOOLEAN GmuRunMapRegion(GPU_SMMU_CONTEXT *smmu, GMU_RUN_MEMORY *memory,
+gmu_run.c:284: if (!GpuSmmuMap(smmu, gmuAddress + i * PAGE_SIZE, physical, PAGE_SIZE)) {
+gmu_run.c:296: RTL_CONSTANT_STRING(L"\\SystemRoot\\System32\\drivers\\elish-gpu\\a650_gmu.bin");
+gmu_run.c:317: info.EndOfFile.QuadPart > 0x100000) {
+gmu_run.c:351: GPU_SMMU_CONTEXT smmu;
+gmu_run.c:360: RtlZeroMemory(&smmu, sizeof(smmu));
+gmu_run.c:400: smmu.Mmio = GmuRunMap(GPU_SMMU_BASE, GPU_SMMU_SIZE);
+gmu_run.c:404: if (smmu.Mmio == NULL || gmu.Mmio == NULL || gmu.Rscc == NULL || gmu.Pdc == NULL) {
+gmu_run.c:410: smmu.TableVirtual = tables.Virtual;
+gmu_run.c:411: smmu.TablePhysical = tablePhysical;
+gmu_run.c:412: smmu.TableSize = tables.Size;
+gmu_run.c:413: smmu.ContextBank = 1;
+gmu_run.c:414: smmu.Unpriv = FALSE;
+gmu_run.c:415: smmu.Log = log;
+gmu_run.c:416: smmu.LogContext = logContext;
+gmu_run.c:418: if (!GpuSmmuBegin(&smmu) ||
+gmu_run.c:419: !GmuRunMapRegion(&smmu, &icache, GMU_ICACHE_ADDRESS) ||
+gmu_run.c:420: !GmuRunMapRegion(&smmu, &dummy, GMU_DUMMY_ADDRESS) ||
+gmu_run.c:421: !GmuRunMapRegion(&smmu, &gmulog, GMU_LOG_ADDRESS) ||
+gmu_run.c:422: !GmuRunMapRegion(&smmu, &hfi, GMU_HFI_ADDRESS)) {
+gmu_run.c:423: log(logContext, "gmu smmu mapping failed", 0);
+gmu_run.c:426: log(logContext, "gmu smmu tables built, bytes used", smmu.TableUsed);
+gmu_run.c:428: GpuSmmuDumpGlobal(&smmu);
+gmu_run.c:429: if (!GpuSmmuCommit(&smmu, GPU_SMMU_SID_GMU, GPU_SMMU_SID_MASK)) {
+gmu_run.c:430: log(logContext, "gmu smmu commit failed", 0);
+gmu_run.c:435: // Does the SMMU itself agree with our tables?  Translate a few GMU addresses through
+gmu_run.c:437: GmuRunCheckXlate(log, logContext, &smmu, GMU_ICACHE_ADDRESS, icache.Virtual);
+gmu_run.c:438: GmuRunCheckXlate(log, logContext, &smmu, GMU_DUMMY_ADDRESS, dummy.Virtual);
+gmu_run.c:439: GmuRunCheckXlate(log, logContext, &smmu, GMU_LOG_ADDRESS, gmulog.Virtual);

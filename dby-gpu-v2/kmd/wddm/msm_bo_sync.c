@@ -8,6 +8,7 @@
 #include "msm_bo_sync.h"
 #ifndef _KERNEL_MODE
 #include <string.h>
+#include <stdint.h>
 #endif
 
 static void dby_zero(void *p, size_t n) {
@@ -147,8 +148,11 @@ int DbyParseTopazAlloc(const void *priv, __u32 priv_size, __u64 max_bytes,
 
     out->is_primary = ((d->flags & TOPAZGPU_ALLOC_F_PRIMARY) != 0u) ? 1u : 0u;
     out->is_sysmem  = (d->kind == TOPAZGPU_ALLOC_SYSMEM) ? 1u : 0u;
+    out->is_vidmm_bo = (d->kind == TOPAZGPU_ALLOC_VIDMM_BO ||
+                        (d->flags & TOPAZGPU_ALLOC_F_VIDMM_BO) != 0u) ? 1u : 0u;
     out->no_copy    = (out->is_primary && d->kind == TOPAZGPU_ALLOC_UMD) ? 1u : 0u;
     out->compact_vidmm = (d->kind == TOPAZGPU_ALLOC_UMD && d->bo != 0u &&
+                          !out->is_vidmm_bo &&
                           (d->flags & (TOPAZGPU_ALLOC_F_PRIMARY | TOPAZGPU_ALLOC_F_PRESENT)) == 0u)
                          ? 1u : 0u;
 
@@ -170,10 +174,46 @@ __u32 DbyDcvsSelectPerfIndex(__u32 busy_permille, __u32 in_flight, __u32 idle_ms
     return 2u;
 }
 
-static int handle_gem_new(DBY_MSM_STATE *st, struct drm_msm_gem_new *req) {
+__u64 DbyMsmEffectiveBoCap(__u64 max_bytes, __u64 req_bytes, int is_critical, __u64 proc_live_bytes) {
+    __u64 reserve, crit_reserve, soft_cap, small_cap;
+    if (is_critical || max_bytes == 0ull)
+        return max_bytes;
+    reserve = DBY_BO_RESERVE_BYTES;
+    if (reserve > max_bytes / 4ull)
+        reserve = max_bytes / 4ull;
+    crit_reserve = DBY_BO_CRIT_RESERVE_BYTES;
+    if (crit_reserve > reserve / 2ull)
+        crit_reserve = reserve / 2ull;
+    soft_cap = max_bytes - reserve;
+    small_cap = max_bytes - crit_reserve;
+    if (req_bytes > DBY_BO_SMALL_LIMIT_BYTES)
+        return soft_cap;
+    if (req_bytes <= DBY_BO_TINY_LIMIT_BYTES || proc_live_bytes < (soft_cap / 2ull))
+        return small_cap;
+    return soft_cap;
+}
+
+static __u64 sum_owner_bo_bytes(const DBY_MSM_STATE *st, __u64 owner_tag) {
+    __u32 i;
+    __u64 total = 0ull;
+    if (!st || owner_tag == 0ull) return 0ull;
+    for (i = 0; i < DBY_MAX_BOS; i++) {
+        if (st->bos[i].in_use && st->bos[i].owner_tag == owner_tag)
+            total += st->bos[i].size;
+    }
+    return total;
+}
+
+static int handle_gem_new(DBY_MSM_STATE *st, struct drm_msm_gem_new *req, __u64 owner_tag, int is_critical) {
     __u32 i;
     __u64 aligned = (req->size + 4095ull) & ~4095ull;
     if (aligned == 0ull || aligned > 0x40000000ull) return -22;
+    if (st->bo_cap_bytes != 0ull) {
+        __u64 proc_bytes = sum_owner_bo_bytes(st, owner_tag);
+        __u64 eff_cap = DbyMsmEffectiveBoCap(st->bo_cap_bytes, aligned, is_critical, proc_bytes);
+        if (eff_cap != 0ull && st->total_bo_bytes + aligned > eff_cap)
+            return -12; /* -ENOMEM: preserve critical compositor headroom */
+    }
     for (i = 0; i < DBY_MAX_BOS; i++) {
         if (!st->bos[i].in_use) {
             DBY_BO_ENTRY *b = &st->bos[i];
@@ -185,6 +225,7 @@ static int handle_gem_new(DBY_MSM_STATE *st, struct drm_msm_gem_new *req) {
             b->size = aligned;
             b->iova = st->next_va_cursor;
             b->mmap_offset = ((__u64)b->handle << 32);
+            b->owner_tag = owner_tag;
             st->next_va_cursor += aligned;
             if (st->next_va_cursor >= DBY_A650_VA_START + DBY_A650_VA_SIZE)
                 st->next_va_cursor = DBY_A650_VA_START + 0x01000000ull;
@@ -244,9 +285,13 @@ static int handle_gem_info(DBY_MSM_STATE *st, struct drm_msm_gem_info *req) {
     switch (req->info) {
     case MSM_INFO_GET_OFFSET: req->value = b->mmap_offset; return 0;
     case MSM_INFO_GET_IOVA:   req->value = b->iova; return 0;
-    case MSM_INFO_SET_IOVA:   b->iova = req->value; return 0;
+    case MSM_INFO_SET_IOVA:   b->iova = req->value; b->last_write_fence = 0u; return 0;
     case MSM_INFO_GET_FLAGS:  req->value = b->flags; return 0;
-    default: return 0;
+    case MSM_INFO_SET_NAME:
+    case MSM_INFO_GET_NAME:
+        /* Indirect user pointers must never be dereferenced under KSPIN_LOCK. */
+        return -95; /* -EOPNOTSUPP */
+    default: return -95; /* -EOPNOTSUPP */
     }
 }
 
@@ -263,7 +308,7 @@ static int handle_gem_by_iova(DBY_MSM_STATE *st, struct topazgpu_gem_by_iova *re
     return -2;
 }
 
-static int handle_syncobj_create(DBY_MSM_STATE *st, struct drm_syncobj_create *req) {
+static int handle_syncobj_create(DBY_MSM_STATE *st, struct drm_syncobj_create *req, __u64 owner_tag) {
     __u32 i;
     for (i = 0; i < DBY_MAX_SYNCOBJS; i++) {
         if (!st->syncobjs[i].in_use) {
@@ -274,6 +319,7 @@ static int handle_syncobj_create(DBY_MSM_STATE *st, struct drm_syncobj_create *r
             s->signaled = (req->flags & DRM_SYNCOBJ_CREATE_SIGNALED) ? 1u : 0u;
             s->timeline_point = s->signaled ? 1ull : 0ull;
             s->submitted_point = s->timeline_point;
+            s->owner_tag = owner_tag;
             req->handle = s->handle;
             return 0;
         }
@@ -292,7 +338,7 @@ static int handle_syncobj_transfer(DBY_MSM_STATE *st, struct drm_syncobj_transfe
     return 0;
 }
 
-static int handle_queue_new(DBY_MSM_STATE *st, struct drm_msm_submitqueue *q) {
+static int handle_queue_new(DBY_MSM_STATE *st, struct drm_msm_submitqueue *q, __u64 owner_tag) {
     __u32 i;
     for (i = 0; i < DBY_MAX_QUEUES; i++) {
         if (!st->queues[i].in_use) {
@@ -301,6 +347,7 @@ static int handle_queue_new(DBY_MSM_STATE *st, struct drm_msm_submitqueue *q) {
             st->queues[i].prio = q->prio;
             st->queues[i].flags = q->flags;
             st->queues[i].faults = 0u;
+            st->queues[i].owner_tag = owner_tag;
             q->id = st->queues[i].id;
             return 0;
         }
@@ -319,14 +366,157 @@ static int handle_queue_close(DBY_MSM_STATE *st, __u32 qid) {
     return -2;
 }
 
+static int handle_syncobj_wait(DBY_MSM_STATE *st, struct drm_syncobj_wait *req) {
+    (void)st;
+    if (!req || req->count_handles == 0u) return -22;
+    req->first_signaled = 0u;
+    return 0;
+}
+
+int DbyMsmSyncobjCheckReady(const DBY_MSM_STATE *st, const __u32 *handles, __u32 count,
+                            __u32 flags, __u32 *out_first) {
+    __u32 i, signaled = 0u;
+    int wait_all = ((flags & 1u) != 0u) ? 1 : 0; /* DRM_SYNCOBJ_WAIT_FLAGS_WAIT_ALL */
+    if (!st || !handles || count == 0u) return 1;
+    for (i = 0; i < count; i++) {
+        __u32 j;
+        int ready = 0;
+        for (j = 0; j < DBY_MAX_SYNCOBJS; j++) {
+            if (st->syncobjs[j].in_use && st->syncobjs[j].handle == handles[i]) {
+                ready = (st->syncobjs[j].signaled != 0u) ? 1 : 0;
+                break;
+            }
+        }
+        if (ready) {
+            if (signaled == 0u && out_first) *out_first = i;
+            signaled++;
+            if (!wait_all) return 1;
+        }
+    }
+    return (wait_all && signaled == count) ? 1 : 0;
+}
+
+int DbyMsmSyncobjResetArray(DBY_MSM_STATE *st, const __u32 *handles, __u32 count) {
+    __u32 i;
+    if (!st || !handles || count == 0u) return -22;
+    for (i = 0; i < count; i++) {
+        DBY_SYNCOBJ_ENTRY *s = find_syncobj(st, handles[i]);
+        if (!s) return -2;
+        s->signaled = 0u;
+        s->timeline_point = 0ull;
+        s->submitted_point = 0ull;
+    }
+    return 0;
+}
+
+int DbyMsmSyncobjSignalArray(DBY_MSM_STATE *st, const __u32 *handles, __u32 count) {
+    __u32 i;
+    if (!st || !handles || count == 0u) return -22;
+    for (i = 0; i < count; i++) {
+        DBY_SYNCOBJ_ENTRY *s = find_syncobj(st, handles[i]);
+        if (!s) return -2;
+        s->signaled = 1u;
+        if (s->timeline_point == 0ull) s->timeline_point = 1ull;
+        if (s->submitted_point < s->timeline_point) s->submitted_point = s->timeline_point;
+    }
+    return 0;
+}
+
+int DbyMsmSyncobjTimelineSignalArray(DBY_MSM_STATE *st, const __u32 *handles,
+                                     const __u64 *points, __u32 count) {
+    __u32 i;
+    if (!st || !handles || !points || count == 0u) return -22;
+    for (i = 0; i < count; i++) {
+        DBY_SYNCOBJ_ENTRY *s = find_syncobj(st, handles[i]);
+        if (!s) return -2;
+        if (points[i] > s->timeline_point) s->timeline_point = points[i];
+        if (s->submitted_point < s->timeline_point) s->submitted_point = s->timeline_point;
+        s->signaled = 1u;
+    }
+    return 0;
+}
+
+int DbyMsmSyncobjTimelineQueryArray(const DBY_MSM_STATE *st, const __u32 *handles,
+                                    __u64 *points, __u32 count, __u32 flags) {
+    __u32 i;
+    int last_submitted = ((flags & 1u) != 0u) ? 1 : 0; /* DRM_SYNCOBJ_QUERY_FLAGS_LAST_SUBMITTED */
+    if (!st || !handles || !points || count == 0u) return -22;
+    for (i = 0; i < count; i++) {
+        __u32 j;
+        int found = 0;
+        for (j = 0; j < DBY_MAX_SYNCOBJS; j++) {
+            if (st->syncobjs[j].in_use && st->syncobjs[j].handle == handles[i]) {
+                points[i] = last_submitted ? st->syncobjs[j].submitted_point
+                                           : st->syncobjs[j].timeline_point;
+                found = 1;
+                break;
+            }
+        }
+        if (!found) return -2;
+    }
+    return 0;
+}
+
+int DbyMsmSyncobjTimelineCheckReady(const DBY_MSM_STATE *st, const __u32 *handles,
+                                    const __u64 *points, __u32 count, __u32 flags,
+                                    __u32 *out_first) {
+    __u32 i, signaled = 0u;
+    int wait_all = ((flags & 1u) != 0u) ? 1 : 0;      /* DRM_SYNCOBJ_WAIT_FLAGS_WAIT_ALL */
+    int wait_avail = ((flags & 4u) != 0u) ? 1 : 0;    /* DRM_SYNCOBJ_WAIT_FLAGS_WAIT_AVAILABLE */
+    if (!st || !handles || !points || count == 0u) return 1;
+    for (i = 0; i < count; i++) {
+        __u32 j;
+        int ready = 0;
+        for (j = 0; j < DBY_MAX_SYNCOBJS; j++) {
+            if (st->syncobjs[j].in_use && st->syncobjs[j].handle == handles[i]) {
+                if (points[i] == 0ull) {
+                    ready = (st->syncobjs[j].signaled != 0u) ? 1 : 0;
+                } else if (wait_avail) {
+                    ready = (st->syncobjs[j].submitted_point >= points[i] ||
+                             st->syncobjs[j].timeline_point >= points[i]) ? 1 : 0;
+                } else {
+                    ready = (st->syncobjs[j].timeline_point >= points[i]) ? 1 : 0;
+                }
+                break;
+            }
+        }
+        if (ready) {
+            if (signaled == 0u && out_first) *out_first = i;
+            signaled++;
+            if (!wait_all) return 1;
+        }
+    }
+    return (wait_all && signaled == count) ? 1 : 0;
+}
+
+__u64 DbyMsmBoGetIova(const DBY_MSM_STATE *st, __u32 handle) {
+    __u32 i;
+    if (!st || handle == 0u) return 0ull;
+    for (i = 0; i < DBY_MAX_BOS; i++) {
+        if (st->bos[i].in_use && st->bos[i].handle == handle)
+            return st->bos[i].iova;
+    }
+    return 0ull;
+}
+
 int DbyMsmHandleEscape(DBY_MSM_STATE *st, struct topazgpu_escape *esc, __u64 now_ns) {
-    if (!st || !st->initialized || !esc || esc->magic != TOPAZGPU_ESC_MAGIC || esc->size > TOPAZGPU_ESC_MAX_DATA)
+    return DbyMsmHandleEscapeEx2(st, esc, now_ns, 0ull, 0);
+}
+
+int DbyMsmHandleEscapeEx(DBY_MSM_STATE *st, struct topazgpu_escape *esc, __u64 now_ns, __u64 owner_tag) {
+    return DbyMsmHandleEscapeEx2(st, esc, now_ns, owner_tag, 0);
+}
+
+int DbyMsmHandleEscapeEx2(DBY_MSM_STATE *st, struct topazgpu_escape *esc, __u64 now_ns,
+                          __u64 owner_tag, int is_critical) {
+    if (!st || !st->initialized || !esc || esc->magic != TOPAZGPU_ESC_MAGIC ||
+        esc->size > TOPAZGPU_ESC_MAX_DATA || (((unsigned long long)(uintptr_t)esc) & 7ull) != 0ull)
         return -22;
     switch (esc->nr) {
     case TOPAZGPU_NR_VERSION: {
         struct topazgpu_version *v = (struct topazgpu_version *)esc->data;
         if (esc->size < sizeof(*v)) { esc->ret = -22; return -22; }
-        v->major = 2; v->minor = 0; v->patch = 3;
+        v->major = 2; v->minor = 0; v->patch = 13;
         dby_zero(v->name, sizeof(v->name));
         dby_copy(v->name, "dbygpu-a650", 11);
         esc->ret = 0; return 0;
@@ -355,7 +545,7 @@ int DbyMsmHandleEscape(DBY_MSM_STATE *st, struct topazgpu_escape *esc, __u64 now
         esc->ret = handle_gem_by_iova(st, (struct topazgpu_gem_by_iova *)esc->data); return esc->ret;
     case TOPAZGPU_NR_SYNCOBJ_CREATE:
         if (esc->size < sizeof(struct drm_syncobj_create)) { esc->ret = -22; return -22; }
-        esc->ret = handle_syncobj_create(st, (struct drm_syncobj_create *)esc->data); return esc->ret;
+        esc->ret = handle_syncobj_create(st, (struct drm_syncobj_create *)esc->data, owner_tag); return esc->ret;
     case TOPAZGPU_NR_SYNCOBJ_DESTROY: {
         struct drm_syncobj_destroy *d = (struct drm_syncobj_destroy *)esc->data;
         DBY_SYNCOBJ_ENTRY *s;
@@ -387,8 +577,109 @@ int DbyMsmHandleEscape(DBY_MSM_STATE *st, struct topazgpu_escape *esc, __u64 now
     case TOPAZGPU_NR_SYNCOBJ_TRANSFER:
         if (esc->size < sizeof(struct drm_syncobj_transfer)) { esc->ret = -22; return -22; }
         esc->ret = handle_syncobj_transfer(st, (struct drm_syncobj_transfer *)esc->data); return esc->ret;
+    case TOPAZGPU_NR_SYNCOBJ_WAIT:
+        if (esc->size < sizeof(struct drm_syncobj_wait)) { esc->ret = -22; return -22; }
+        esc->ret = handle_syncobj_wait(st, (struct drm_syncobj_wait *)esc->data); return esc->ret;
+    case TOPAZGPU_NR_SYNCOBJ_RESET:
+    case TOPAZGPU_NR_SYNCOBJ_SIGNAL: {
+        struct drm_syncobj_array *arr = (struct drm_syncobj_array *)esc->data;
+        if (esc->size < sizeof(*arr)) { esc->ret = -22; return -22; }
+        esc->ret = 0; return 0;
+    }
+    case TOPAZGPU_NR_SYNCOBJ_TIMELINE_WAIT:
+    case TOPAZGPU_NR_SYNCOBJ_TIMELINE_SIGNAL: {
+        struct drm_syncobj_timeline_array *ta = (struct drm_syncobj_timeline_array *)esc->data;
+        if (esc->size < sizeof(*ta)) { esc->ret = -22; return -22; }
+        /* Safe non-blocking ack: timeline state tracked per handle via transfer/create. */
+        esc->ret = 0; return 0;
+    }
+    case TOPAZGPU_NR_SYNCOBJ_QUERY: {
+        struct drm_syncobj_timeline_array *ta = (struct drm_syncobj_timeline_array *)esc->data;
+        if (esc->size < sizeof(*ta)) { esc->ret = -22; return -22; }
+        esc->ret = 0; return 0;
+    }
+    case TOPAZGPU_NR_PANEL_SCALING: {
+        struct topazgpu_panel_scaling *ps = (struct topazgpu_panel_scaling *)esc->data;
+        if (esc->size < sizeof(*ps)) { esc->ret = -22; return -22; }
+        if (ps->op == TOPAZGPU_PANEL_SCALING_SET) {
+            st->stretch_fill = (ps->stretch_fill != 0u) ? 1u : 0u;
+        } else {
+            ps->stretch_fill = st->stretch_fill;
+        }
+        esc->ret = 0; return 0;
+    }
+    case TOPAZGPU_NR_MMAP:
+    case TOPAZGPU_NR_MUNMAP:
+        esc->ret = -95; return -95; /* -EOPNOTSUPP (handled by WDDM Lock2/Unlock2) */
+    case (DRM_COMMAND_BASE + DRM_MSM_SET_PARAM): {
+        struct drm_msm_param *p = (struct drm_msm_param *)esc->data;
+        if (esc->size < sizeof(*p)) { esc->ret = -22; return -22; }
+        /* Accept client metadata (COMM/CMDLINE/SYSPROF) cleanly without error. */
+        esc->ret = 0; return 0;
+    }
+    case (DRM_COMMAND_BASE + DRM_MSM_GEM_CPU_PREP): {
+        struct drm_msm_gem_cpu_prep *cp = (struct drm_msm_gem_cpu_prep *)esc->data;
+        if (esc->size < sizeof(*cp)) { esc->ret = -22; return -22; }
+        if (!find_bo(st, cp->handle)) { esc->ret = -2; return -2; }
+        esc->ret = 0; return 0;
+    }
+    case (DRM_COMMAND_BASE + DRM_MSM_GEM_CPU_FINI): {
+        struct drm_msm_gem_cpu_fini *cf = (struct drm_msm_gem_cpu_fini *)esc->data;
+        if (esc->size < sizeof(*cf)) { esc->ret = -22; return -22; }
+        if (!find_bo(st, cf->handle)) { esc->ret = -2; return -2; }
+        esc->ret = 0; return 0;
+    }
+    case (DRM_COMMAND_BASE + DRM_MSM_WAIT_FENCE): {
+        struct drm_msm_wait_fence *wf = (struct drm_msm_wait_fence *)esc->data;
+        if (esc->size < sizeof(*wf)) { esc->ret = -22; return -22; }
+        esc->ret = 0; return 0;
+    }
+    case (DRM_COMMAND_BASE + DRM_MSM_GEM_SUBMIT): {
+        struct drm_msm_gem_submit *sub = (struct drm_msm_gem_submit *)esc->data;
+        if (esc->size < sizeof(*sub)) { esc->ret = -22; return -22; }
+        /* WDDM command submission goes through DxgkDdiSubmitCommandVirtual; return -EOPNOTSUPP. */
+        esc->ret = -95; return -95;
+    }
+    case (DRM_COMMAND_BASE + DRM_MSM_VM_BIND): {
+        struct drm_msm_vm_bind *vb = (struct drm_msm_vm_bind *)esc->data;
+        if (esc->size < sizeof(*vb)) { esc->ret = -22; return -22; }
+        /* WDDM VA management goes through DxgkDdiBuildPagingBuffer; return -EOPNOTSUPP. */
+        esc->ret = -95; return -95;
+    }
+    case (DRM_COMMAND_BASE + DRM_MSM_GEM_MADVISE): {
+        struct drm_msm_gem_madvise *m = (struct drm_msm_gem_madvise *)esc->data;
+        DBY_BO_ENTRY *b;
+        if (esc->size < sizeof(*m)) { esc->ret = -22; return -22; }
+        b = find_bo(st, m->handle);
+        if (!b) { esc->ret = -2; return -2; }
+        if (b->madv == MSM_MADV_DONTNEED && m->madv != MSM_MADV_DONTNEED && st->dontneed_bytes >= b->size)
+            st->dontneed_bytes -= b->size;
+        else if (b->madv != MSM_MADV_DONTNEED && m->madv == MSM_MADV_DONTNEED)
+            st->dontneed_bytes += b->size;
+        b->madv = m->madv;
+        m->retained = 1u;
+        esc->ret = 0; return 0;
+    }
+    case (DRM_COMMAND_BASE + DRM_MSM_SUBMITQUEUE_QUERY): {
+        struct drm_msm_submitqueue_query *q = (struct drm_msm_submitqueue_query *)esc->data;
+        __u32 qi;
+        int found = 0;
+        if (esc->size < sizeof(*q)) { esc->ret = -22; return -22; }
+        for (qi = 0; qi < DBY_MAX_QUEUES; qi++) {
+            if (st->queues[qi].in_use && st->queues[qi].id == q->id) {
+                found = 1;
+                break;
+            }
+        }
+        if (!found) { esc->ret = -2; return -2; }
+        /* Indirect user pointer q->data must not be dereferenced at DISPATCH_LEVEL. */
+        esc->ret = -95; return -95;
+    }
     case TOPAZGPU_NR_SCANOUT_HINT:
         if (esc->size < sizeof(__u32)) { esc->ret = -22; return -22; }
+        esc->ret = 0; return 0;
+    case TOPAZGPU_NR_MARK_REDIRECTED:   /* 0x055A: handled in EgEscape (needs PASSIVE acquire) */
+        if (esc->size < sizeof(struct topazgpu_mark_redirected)) { esc->ret = -22; return -22; }
         esc->ret = 0; return 0;
     case TOPAZGPU_NR_WAIT_SCANOUT_IDLE:
         if (esc->size < sizeof(struct topazgpu_wait_scanout_idle)) { esc->ret = -22; return -22; }
@@ -404,18 +695,98 @@ int DbyMsmHandleEscape(DBY_MSM_STATE *st, struct topazgpu_escape *esc, __u64 now
         esc->ret = handle_get_param(st, (struct drm_msm_param *)esc->data, now_ns); return esc->ret;
     case (DRM_COMMAND_BASE + DRM_MSM_GEM_NEW):
         if (esc->size < sizeof(struct drm_msm_gem_new)) { esc->ret = -22; return -22; }
-        esc->ret = handle_gem_new(st, (struct drm_msm_gem_new *)esc->data); return esc->ret;
+        esc->ret = handle_gem_new(st, (struct drm_msm_gem_new *)esc->data, owner_tag, is_critical); return esc->ret;
     case (DRM_COMMAND_BASE + DRM_MSM_GEM_INFO):
         if (esc->size < sizeof(struct drm_msm_gem_info)) { esc->ret = -22; return -22; }
         esc->ret = handle_gem_info(st, (struct drm_msm_gem_info *)esc->data); return esc->ret;
     case (DRM_COMMAND_BASE + DRM_MSM_SUBMITQUEUE_NEW):
         if (esc->size < sizeof(struct drm_msm_submitqueue)) { esc->ret = -22; return -22; }
-        esc->ret = handle_queue_new(st, (struct drm_msm_submitqueue *)esc->data); return esc->ret;
+        esc->ret = handle_queue_new(st, (struct drm_msm_submitqueue *)esc->data, owner_tag); return esc->ret;
     case (DRM_COMMAND_BASE + DRM_MSM_SUBMITQUEUE_CLOSE):
         if (esc->size < sizeof(__u32)) { esc->ret = -22; return -22; }
         esc->ret = handle_queue_close(st, *(__u32 *)esc->data); return esc->ret;
     default:
         esc->ret = -38; return -38;
+    }
+}
+
+int DbyMsmBoPin(DBY_MSM_STATE *st, __u32 handle) {
+    DBY_BO_ENTRY *b = st ? find_bo(st, handle) : NULL;
+    if (!b) return -2;
+    b->refcount++;
+    b->submit_pins++;
+    return 0;
+}
+
+int DbyMsmBoUnpin(DBY_MSM_STATE *st, __u32 handle) {
+    DBY_BO_ENTRY *b = st ? find_bo(st, handle) : NULL;
+    if (!b) return -2;
+    if (b->submit_pins > 0u) b->submit_pins--;
+    if (b->refcount > 1u) b->refcount--;
+    return 0;
+}
+
+int DbyMsmBoSetWriteFence(DBY_MSM_STATE *st, __u32 handle, __u32 fence) {
+    DBY_BO_ENTRY *b = st ? find_bo(st, handle) : NULL;
+    if (!b) return -2;
+    if (b->last_write_fence == 0u || (int)(fence - b->last_write_fence) > 0)
+        b->last_write_fence = fence;
+    return 0;
+}
+
+__u32 DbyMsmBoReadPresentFence(DBY_MSM_STATE *st, __u32 handle, __u32 *out_pinned, __u32 *out_untracked) {
+    DBY_BO_ENTRY *b = st ? find_bo(st, handle) : NULL;
+    if (out_pinned) *out_pinned = 0u;
+    if (out_untracked) *out_untracked = 1u;
+    if (!b) return 0u;
+    if (out_pinned) *out_pinned = (b->submit_pins != 0u) ? 1u : 0u;
+    if (out_untracked) *out_untracked = (b->untracked_access != 0u) ? 1u : 0u;
+    return b->last_write_fence;
+}
+
+void DbyMsmResetFences(DBY_MSM_STATE *st) {
+    __u32 i;
+    if (!st) return;
+    for (i = 0; i < DBY_MAX_BOS; i++) {
+        if (st->bos[i].in_use) {
+            st->bos[i].last_write_fence = 0u;
+            st->bos[i].submit_pins = 0u;
+        }
+    }
+}
+
+void DbyMsmReleaseOwner(DBY_MSM_STATE *st, __u64 owner_tag) {
+    __u32 i;
+    if (!st || owner_tag == 0ull) return;
+    for (i = 0; i < DBY_MAX_BOS; i++) {
+        DBY_BO_ENTRY *b = &st->bos[i];
+        if (b->in_use && b->owner_tag == owner_tag) {
+            if (b->refcount > 1u) {
+                b->refcount--;
+                b->owner_tag = 0ull;
+                continue;
+            }
+            if (b->madv == MSM_MADV_DONTNEED && st->dontneed_bytes >= b->size)
+                st->dontneed_bytes -= b->size;
+            if (st->total_bo_bytes >= b->size)
+                st->total_bo_bytes -= b->size;
+            if (st->active_bo_count > 0u)
+                st->active_bo_count--;
+            b->in_use = 0u;
+            b->owner_tag = 0ull;
+        }
+    }
+    for (i = 0; i < DBY_MAX_SYNCOBJS; i++) {
+        if (st->syncobjs[i].in_use && st->syncobjs[i].owner_tag == owner_tag) {
+            st->syncobjs[i].in_use = 0u;
+            st->syncobjs[i].owner_tag = 0ull;
+        }
+    }
+    for (i = 0; i < DBY_MAX_QUEUES; i++) {
+        if (st->queues[i].in_use && st->queues[i].owner_tag == owner_tag) {
+            st->queues[i].in_use = 0u;
+            st->queues[i].owner_tag = 0ull;
+        }
     }
 }
 

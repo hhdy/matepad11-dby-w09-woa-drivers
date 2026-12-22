@@ -153,7 +153,7 @@ static BOOLEAN SmmuMapPage(GPU_SMMU_CONTEXT *smmu, ULONGLONG *level1,
     // level 3 permission fault (FSR 0x40000408, FSYNR0 0x00030013, FAR 0x01300100).
     table[(address >> 12) & (ENTRIES_PER_TABLE - 1)] =
         (physical & 0x0000FFFFFFFFF000ull) | PTE_PAGE | PTE_ATTRINDX(0) | PTE_AP_RW |
-        (smmu->ContextBank != 0 ? PTE_AP_UNPRIV : 0) | PTE_SH_NONE | PTE_AF;
+        (smmu->Unpriv ? PTE_AP_UNPRIV : 0) | PTE_SH_NONE | PTE_AF;
     return TRUE;
 }
 
@@ -240,6 +240,7 @@ BOOLEAN GpuSmmuCommit(GPU_SMMU_CONTEXT *smmu, ULONG streamId, ULONG streamMask)
     SmmuWrite(smmu, SmmuCbReg(smmu, SMMU_CB_MAIR0), SMMU_MAIR0_VALUE);
     SmmuWrite(smmu, SmmuCbReg(smmu, SMMU_CB_MAIR1), 0);
     SmmuWrite(smmu, SmmuCbReg(smmu, SMMU_CB_CONTEXTIDR), 0);
+    SmmuWrite(smmu, SMMU_SGFSR, 0xFFFFFFFFu);                    // clear stale global faults
     SmmuWrite(smmu, SmmuCbReg(smmu, SMMU_CB_FSR), 0xFFFFFFFFu);  // clear old faults
 
     // Invalidate anything stale for this bank before switching it on.
@@ -446,6 +447,18 @@ VOID GpuSmmuSetStallOnFault(GPU_SMMU_CONTEXT *smmu)
     SmmuWrite(smmu, SmmuCbReg(smmu, SMMU_CB_FSR), 0xFFFFFFFFu);
     smmu->Log(smmu->LogContext, "smmu cb sctlr stall", SmmuRead(smmu, reg));
     smmu->Log(smmu->LogContext, "smmu cb fsr cleared", SmmuRead(smmu, SmmuCbReg(smmu, SMMU_CB_FSR)));
+}
+
+// Terminate on fault cleanly (CFCFG=0, CFRE=1, CFIE=1) so a stray access never deadlocks the AXI bus.
+VOID GpuSmmuClearStallOnFault(GPU_SMMU_CONTEXT *smmu)
+{
+    ULONG reg = SmmuCbReg(smmu, SMMU_CB_SCTLR);
+
+    SmmuWrite(smmu, SmmuCbReg(smmu, SMMU_CB_FSR), 0xFFFFFFFFu);
+    SmmuWrite(smmu, reg, SMMU_CB_SCTLR_M | SMMU_CB_SCTLR_TRE | SMMU_CB_SCTLR_AFE |
+                         SMMU_CB_SCTLR_CFIE | SMMU_CB_SCTLR_CFRE);
+    KeMemoryBarrier();
+    smmu->Log(smmu->LogContext, "smmu cb sctlr term", SmmuRead(smmu, reg));
 }
 
 ULONG GpuSmmuReadFsynr0(GPU_SMMU_CONTEXT *smmu)

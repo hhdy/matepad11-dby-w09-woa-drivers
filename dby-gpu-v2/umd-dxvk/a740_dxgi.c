@@ -79,7 +79,7 @@ HRESULT a740_sync_gpu_paced(A740D11Device *device, UINT run_ahead) {
     }
 
     if (!device->base.presentLockInit) {
-        if (run_ahead > 0u && device->base.pDev1) {
+        if (device->base.pDev1) {
             if (FAILED(DXVK_IDXGIVkInteropDevice1_FlushRenderingCommands(device->base.pDev1)))
                 ID3D11DeviceContext1_Flush(device->base.pCtx1);
         } else {
@@ -91,7 +91,7 @@ HRESULT a740_sync_gpu_paced(A740D11Device *device, UINT run_ahead) {
     EnterCriticalSection(&device->base.presentLock);
     if (!device->base.presentFenceReady || device->base.presentFenceDisabled ||
         !device->base.pPresentFence || !device->base.pCtx4) {
-        if (run_ahead > 0u && device->base.pDev1) {
+        if (device->base.pDev1) {
             if (FAILED(DXVK_IDXGIVkInteropDevice1_FlushRenderingCommands(device->base.pDev1)))
                 ID3D11DeviceContext1_Flush(device->base.pCtx1);
         } else {
@@ -103,9 +103,9 @@ HRESULT a740_sync_gpu_paced(A740D11Device *device, UINT run_ahead) {
 
     UINT64 sig_val = ++device->base.presentFenceValue;
     HRESULT hr = ID3D11DeviceContext4_Signal(device->base.pCtx4, device->base.pPresentFence, sig_val);
-    if (run_ahead > 0u && device->base.pDev1) {
-        /* Push DXVK's CS queue all the way into KMD RING[2] FIFO so Bo->LastFence is
-         * stamped BEFORE pfnPresentCb hands the buffer to DWM or EngThread::Blt(). */
+    if (device->base.pDev1) {
+        /* 0x055I: Push DXVK's CS queue all the way into KMD RING[2] FIFO regardless of run_ahead
+         * so Bo->LastFence is stamped BEFORE pfnPresentCb hands the buffer to DWM or EngThread::Blt(). */
         if (FAILED(DXVK_IDXGIVkInteropDevice1_FlushRenderingCommands(device->base.pDev1)))
             ID3D11DeviceContext1_Flush(device->base.pCtx1);
     } else {
@@ -253,6 +253,23 @@ struct dby_elish_escape_flip {
 
 #define DBY_ELISH_ESCAPE_DIRECT_FLIP_MAGIC 0x504C4644u
 #define DBY_ELISH_DFLP_FLAG_RELEASE        1u
+#define DBY_ELISH_DFLP_FLAG_ASYNC_FENCE    4u
+#define DBY_ELISH_ESCAPE_DIRECT_PIN_MAGIC  0x4E495044u /* "DPIN" */
+
+struct dby_elish_escape_direct_pin {
+    unsigned int magic;
+    unsigned int width;
+    unsigned int height;
+    unsigned int pitch;
+    unsigned int km_alloc;
+    unsigned int status;
+    unsigned long long cpu_va;
+    unsigned long long size;
+    unsigned int iova;
+    unsigned int slot;
+    unsigned int cache_hit;
+    unsigned int reserved;
+};
 
 struct dby_elish_escape_direct_flip {
     unsigned int magic;
@@ -280,60 +297,145 @@ static HRESULT a740_dxgi_blt_stretch(
 
 static BOOL dby_fb_escape(A740D11Device *device, void *buf, UINT sz);
 
+static void dby_flip_enqueue(
+    A740D11Device *device,
+    UINT64 fence,
+    UINT buf,
+    BOOL is_direct,
+    UINT64 cpu_va,
+    UINT64 size)
+{
+    EnterCriticalSection(&device->dby_flip_lock);
+    if (device->dby_flip_q_count >= 4u) {
+        LeaveCriticalSection(&device->dby_flip_lock);
+        if (device->dby_flip_space_ev)
+            WaitForSingleObject(device->dby_flip_space_ev, 500u);
+        EnterCriticalSection(&device->dby_flip_lock);
+        if (device->dby_flip_q_count >= 4u) {
+            /* Safety valve: never deadlock DWM if worker is stalled; drop oldest entry */
+            device->dby_flip_q_head = (device->dby_flip_q_head + 1u) & 3u;
+            device->dby_flip_q_count--;
+        }
+    }
+    UINT idx = device->dby_flip_q_tail;
+    device->dby_flip_q[idx].fence     = fence;
+    device->dby_flip_q[idx].buf       = buf;
+    device->dby_flip_q[idx].is_direct = is_direct;
+    device->dby_flip_q[idx].cpu_va    = cpu_va;
+    device->dby_flip_q[idx].size      = size;
+    device->dby_flip_q_tail           = (idx + 1u) & 3u;
+    device->dby_flip_q_count++;
+    if (device->dby_flip_q_count >= 4u && device->dby_flip_space_ev)
+        ResetEvent(device->dby_flip_space_ev);
+    if (device->dby_flip_idle_ev)
+        ResetEvent(device->dby_flip_idle_ev);
+    LeaveCriticalSection(&device->dby_flip_lock);
+    if (device->dby_flip_kick_ev)
+        SetEvent(device->dby_flip_kick_ev);
+}
+
 static DWORD WINAPI dby_flip_thread_proc(LPVOID arg) {
     A740D11Device *device = (A740D11Device *)arg;
     while (WaitForSingleObject(device->dby_flip_kick_ev, INFINITE) == WAIT_OBJECT_0) {
-        if (InterlockedCompareExchange(&device->dby_flip_stop, 0, 0) != 0)
-            break;
-        UINT64 fence = device->dby_flip_pending_fence;
-        UINT buf = device->dby_flip_pending_buf;
-        BOOL is_direct = device->dby_flip_pending_is_direct;
-        UINT64 direct_va = device->dby_flip_pending_cpu_va;
-        UINT64 direct_sz = device->dby_flip_pending_size;
-        if (device->base.pPresentFence && device->dby_flip_fence_ev && fence != 0ULL) {
-            if (ID3D11Fence_GetCompletedValue(device->base.pPresentFence) < fence) {
-                if (SUCCEEDED(ID3D11Fence_SetEventOnCompletion(
-                        device->base.pPresentFence, fence, device->dby_flip_fence_ev))) {
+        for (;;) {
+            EnterCriticalSection(&device->dby_flip_lock);
+            if (InterlockedCompareExchange(&device->dby_flip_stop, 0, 0) != 0) {
+                device->dby_flip_q_count  = 0u;
+                device->dby_flip_in_flight = FALSE;
+                if (device->dby_flip_idle_ev)  SetEvent(device->dby_flip_idle_ev);
+                if (device->dby_flip_space_ev) SetEvent(device->dby_flip_space_ev);
+                LeaveCriticalSection(&device->dby_flip_lock);
+                return 0u;
+            }
+            if (device->dby_flip_q_count == 0u) {
+                device->dby_flip_in_flight = FALSE;
+                if (device->dby_flip_idle_ev)  SetEvent(device->dby_flip_idle_ev);
+                if (device->dby_flip_space_ev) SetEvent(device->dby_flip_space_ev);
+                LeaveCriticalSection(&device->dby_flip_lock);
+                break;
+            }
+            /* Coalesce superseded direct-flip frames whose newer frame is already GPU-complete */
+            if (device->dby_flip_q_count > 1u && device->base.pPresentFence) {
+                UINT64 done_fence = 0ULL;
+                if (device->base.presentLockInit) EnterCriticalSection(&device->base.presentLock);
+                if (device->base.pPresentFence)
+                    done_fence = ID3D11Fence_GetCompletedValue(device->base.pPresentFence);
+                if (device->base.presentLockInit) LeaveCriticalSection(&device->base.presentLock);
+                while (device->dby_flip_q_count > 1u) {
+                    UINT h0 = device->dby_flip_q_head;
+                    UINT h1 = (h0 + 1u) & 3u;
+                    if (device->dby_flip_q[h0].is_direct &&
+                        device->dby_flip_q[h1].is_direct &&
+                        device->dby_flip_q[h1].fence <= done_fence) {
+                        device->dby_flip_q_head = h1;
+                        device->dby_flip_q_count--;
+                    } else {
+                        break;
+                    }
+                }
+            }
+            UINT idx          = device->dby_flip_q_head;
+            UINT64 fence      = device->dby_flip_q[idx].fence;
+            UINT buf          = device->dby_flip_q[idx].buf;
+            BOOL is_direct    = device->dby_flip_q[idx].is_direct;
+            UINT64 direct_va  = device->dby_flip_q[idx].cpu_va;
+            UINT64 direct_sz  = device->dby_flip_q[idx].size;
+            device->dby_flip_q_head = (idx + 1u) & 3u;
+            device->dby_flip_q_count--;
+            device->dby_flip_in_flight = TRUE;
+            if (device->dby_flip_space_ev)
+                SetEvent(device->dby_flip_space_ev);
+            LeaveCriticalSection(&device->dby_flip_lock);
+
+            if (device->base.pPresentFence && device->dby_flip_fence_ev && fence != 0ULL) {
+                BOOL need_wait = FALSE;
+                HRESULT fhr = E_FAIL;
+                if (device->base.presentLockInit) EnterCriticalSection(&device->base.presentLock);
+                if (device->base.pPresentFence &&
+                    ID3D11Fence_GetCompletedValue(device->base.pPresentFence) < fence) {
+                    fhr = ID3D11Fence_SetEventOnCompletion(
+                        device->base.pPresentFence, fence, device->dby_flip_fence_ev);
+                    need_wait = SUCCEEDED(fhr);
+                }
+                if (device->base.presentLockInit) LeaveCriticalSection(&device->base.presentLock);
+                if (need_wait) {
                     WaitForSingleObject(device->dby_flip_fence_ev, 1000u);
                 }
             }
-        }
-        if (is_direct) {
-            struct dby_elish_escape_direct_flip df;
-            memset(&df, 0, sizeof(df));
-            df.magic  = DBY_ELISH_ESCAPE_DIRECT_FLIP_MAGIC;
-            df.width  = device->dby_fb_w;
-            df.height = device->dby_fb_h;
-            df.pitch  = device->dby_fb_w * 4u;
-            df.cpu_va = direct_va;
-            df.size   = direct_sz;
-            if (dby_fb_escape(device, &df, (UINT)sizeof(df)) && df.status != 0u) {
-                device->dby_direct_flip_count++;
+            if (is_direct) {
+                struct dby_elish_escape_direct_flip df;
+                memset(&df, 0, sizeof(df));
+                df.magic  = DBY_ELISH_ESCAPE_DIRECT_FLIP_MAGIC;
+                df.width  = device->dby_fb_w;
+                df.height = device->dby_fb_h;
+                df.pitch  = device->dby_fb_w * 4u;
+                df.cpu_va = direct_va;
+                df.size   = direct_sz;
+                if (dby_fb_escape(device, &df, (UINT)sizeof(df)) && df.status != 0u) {
+                    InterlockedIncrement((volatile LONG *)&device->dby_direct_flip_count);
+                }
             } else {
-                device->dby_direct_flip_disabled = TRUE;
-            }
-        } else {
-            struct dby_elish_escape_flip fl;
-            memset(&fl, 0, sizeof(fl));
-            fl.magic  = DBY_ELISH_ESCAPE_FLIP_MAGIC;
-            fl.buffer = buf;
-            if (dby_fb_escape(device, &fl, (UINT)sizeof(fl))) {
-                device->dby_fb_front = buf;
-                /* With 2 buffers, wait for hardware MDP VSync to latch `buf` so the previous
-                 * front buffer (buf ^ 1) is no longer scanning out before GPU blits the next frame.
-                 * With 3 buffers, (buf + 1) % 3 is neither scanning out nor pending, and KMD's
-                 * next flip waits for `buf` to latch before programming it, eliminating VSync stall. */
-                if (device->dby_fb_count < 3u) {
-                    struct dby_elish_escape_flip fw;
-                    memset(&fw, 0, sizeof(fw));
-                    fw.magic       = DBY_ELISH_ESCAPE_FLIP_MAGIC;
-                    fw.buffer      = DBY_ELISH_FLIP_WAIT;
-                    fw.max_wait_us = 20000u;
-                    (void)dby_fb_escape(device, &fw, (UINT)sizeof(fw));
+                struct dby_elish_escape_flip fl;
+                memset(&fl, 0, sizeof(fl));
+                fl.magic  = DBY_ELISH_ESCAPE_FLIP_MAGIC;
+                fl.buffer = buf;
+                if (dby_fb_escape(device, &fl, (UINT)sizeof(fl))) {
+                    device->dby_fb_front = buf;
+                    /* With 2 buffers, wait for hardware MDP VSync to latch `buf` so the previous
+                     * front buffer (buf ^ 1) is no longer scanning out before GPU blits the next frame.
+                     * With 3 buffers, (buf + 1) % 3 is neither scanning out nor pending, and KMD's
+                     * next flip waits for `buf` to latch before programming it, eliminating VSync stall. */
+                    if (device->dby_fb_count < 3u) {
+                        struct dby_elish_escape_flip fw;
+                        memset(&fw, 0, sizeof(fw));
+                        fw.magic       = DBY_ELISH_ESCAPE_FLIP_MAGIC;
+                        fw.buffer      = DBY_ELISH_FLIP_WAIT;
+                        fw.max_wait_us = 20000u;
+                        (void)dby_fb_escape(device, &fw, (UINT)sizeof(fw));
+                    }
                 }
             }
         }
-        SetEvent(device->dby_flip_done_ev);
     }
     return 0u;
 }
@@ -341,8 +443,8 @@ static DWORD WINAPI dby_flip_thread_proc(LPVOID arg) {
 void a740_dby_direct_release_va(A740D11Device *device, void *cpu_va) {
     if (!device)
         return;
-    if (device->dby_flip_thread && device->dby_flip_done_ev)
-        WaitForSingleObject(device->dby_flip_done_ev, 500u);
+    if (device->dby_flip_thread && device->dby_flip_idle_ev)
+        WaitForSingleObject(device->dby_flip_idle_ev, 500u);
     struct dby_elish_escape_direct_flip df;
     memset(&df, 0, sizeof(df));
     df.magic  = DBY_ELISH_ESCAPE_DIRECT_FLIP_MAGIC;
@@ -358,14 +460,25 @@ void a740_dby_fb_cleanup(A740D11Device *device) {
         InterlockedExchange(&device->dby_flip_stop, 1);
         if (device->dby_flip_kick_ev)
             SetEvent(device->dby_flip_kick_ev);
+        if (device->dby_flip_space_ev)
+            SetEvent(device->dby_flip_space_ev);
         WaitForSingleObject(device->dby_flip_thread, 2000u);
         CloseHandle(device->dby_flip_thread);
         device->dby_flip_thread = NULL;
     }
     if (device->dby_flip_kick_ev)  { CloseHandle(device->dby_flip_kick_ev);  device->dby_flip_kick_ev  = NULL; }
-    if (device->dby_flip_done_ev)  { CloseHandle(device->dby_flip_done_ev);  device->dby_flip_done_ev  = NULL; }
+    if (device->dby_flip_space_ev) { CloseHandle(device->dby_flip_space_ev); device->dby_flip_space_ev = NULL; }
+    if (device->dby_flip_idle_ev)  { CloseHandle(device->dby_flip_idle_ev);  device->dby_flip_idle_ev  = NULL; }
     if (device->dby_flip_fence_ev) { CloseHandle(device->dby_flip_fence_ev); device->dby_flip_fence_ev = NULL; }
-    device->dby_flip_stop = 0;
+    if (device->dby_flip_lock_init) {
+        DeleteCriticalSection(&device->dby_flip_lock);
+        device->dby_flip_lock_init = FALSE;
+    }
+    device->dby_flip_q_head    = 0u;
+    device->dby_flip_q_tail    = 0u;
+    device->dby_flip_q_count   = 0u;
+    device->dby_flip_in_flight = FALSE;
+    device->dby_flip_stop      = 0;
     a740_dby_direct_release_va(device, NULL);
     HMODULE hVk = a740_vk_get_icd_module();
     PFN_elish_ext_unregister pfnUnreg = hVk
@@ -548,27 +661,39 @@ static BOOL dby_fb_gpu_init(A740D11Device *device) {
         device->dby_fb_res[b]      = r;
     }
 
-    device->dby_fb_w      = fbi.width;
-    device->dby_fb_h      = fbi.height;
-    device->dby_fb_double = dbl;
-    device->dby_fb_count  = nbuf;
-    device->dby_fb_front  = (nbuf > 1u && flq.front < nbuf) ? flq.front : 0u;
-    device->dby_fb_state  = 1;
+    device->dby_fb_w         = fbi.width;
+    device->dby_fb_h         = fbi.height;
+    device->dby_fb_double    = dbl;
+    device->dby_fb_count     = nbuf;
+    device->dby_fb_front     = (nbuf > 1u && flq.front < nbuf) ? flq.front : 0u;
+    device->dby_fb_next_back = (nbuf > 1u) ? ((device->dby_fb_front + 1u) % nbuf) : 0u;
+    device->dby_fb_state     = 1;
     if (dbl && !device->dby_flip_thread && device->base.presentFenceReady &&
         device->base.pPresentFence && device->base.pCtx4) {
-        device->dby_flip_stop     = 0;
-        device->dby_flip_kick_ev  = CreateEventW(NULL, FALSE, FALSE, NULL);
-        device->dby_flip_done_ev  = CreateEventW(NULL, TRUE,  TRUE,  NULL);
-        device->dby_flip_fence_ev = CreateEventW(NULL, FALSE, FALSE, NULL);
-        if (device->dby_flip_kick_ev && device->dby_flip_done_ev && device->dby_flip_fence_ev) {
+        InitializeCriticalSection(&device->dby_flip_lock);
+        device->dby_flip_lock_init = TRUE;
+        device->dby_flip_q_head    = 0u;
+        device->dby_flip_q_tail    = 0u;
+        device->dby_flip_q_count   = 0u;
+        device->dby_flip_in_flight = FALSE;
+        device->dby_flip_stop      = 0;
+        device->dby_flip_kick_ev   = CreateEventW(NULL, FALSE, FALSE, NULL);
+        device->dby_flip_space_ev  = CreateEventW(NULL, TRUE,  TRUE,  NULL);
+        device->dby_flip_idle_ev   = CreateEventW(NULL, TRUE,  TRUE,  NULL);
+        device->dby_flip_fence_ev  = CreateEventW(NULL, FALSE, FALSE, NULL);
+        if (device->dby_flip_kick_ev && device->dby_flip_space_ev &&
+            device->dby_flip_idle_ev && device->dby_flip_fence_ev) {
             device->dby_flip_thread = CreateThread(NULL, 0, dby_flip_thread_proc, device, 0, NULL);
             if (device->dby_flip_thread)
                 SetThreadPriority(device->dby_flip_thread, THREAD_PRIORITY_ABOVE_NORMAL);
         }
         if (!device->dby_flip_thread) {
             if (device->dby_flip_kick_ev)  { CloseHandle(device->dby_flip_kick_ev);  device->dby_flip_kick_ev  = NULL; }
-            if (device->dby_flip_done_ev)  { CloseHandle(device->dby_flip_done_ev);  device->dby_flip_done_ev  = NULL; }
+            if (device->dby_flip_space_ev) { CloseHandle(device->dby_flip_space_ev); device->dby_flip_space_ev = NULL; }
+            if (device->dby_flip_idle_ev)  { CloseHandle(device->dby_flip_idle_ev);  device->dby_flip_idle_ev  = NULL; }
             if (device->dby_flip_fence_ev) { CloseHandle(device->dby_flip_fence_ev); device->dby_flip_fence_ev = NULL; }
+            DeleteCriticalSection(&device->dby_flip_lock);
+            device->dby_flip_lock_init = FALSE;
         }
     }
     A740_INFO("DBY-FB: GPU direct scanout ready %ux%u pitch=%u nbuf=%u double=%d triple=%d async=%d va0=0x%llx va1=0x%llx va2=0x%llx",
@@ -576,16 +701,108 @@ static BOOL dby_fb_gpu_init(A740D11Device *device) {
     return TRUE;
 }
 
-static BOOL dby_gpu_present_primary(A740D11Device *device, A740D11Resource *src) {
+static BOOL dby_probe_async_dflp(A740D11Device *device) {
+    if (!device)
+        return FALSE;
+    if (device->dby_async_dflp_probed)
+        return device->dby_async_dflp;
+    device->dby_async_dflp_probed = TRUE;
+    device->dby_async_dflp = FALSE;
+    struct {
+        unsigned magic;
+        unsigned nr;
+        unsigned size;
+        int      ret;
+        unsigned char data[1024]; /* TOPAZGPU_ESC_MAX_DATA: KMD checks >= sizeof(topazgpu_escape) */
+    } esc;
+    struct {
+        int major, minor, patch;
+        char name[16];
+    } ver;
+    memset(&esc, 0, sizeof(esc));
+    memset(&ver, 0, sizeof(ver));
+    esc.magic = 0x55504754u; /* 'TGPU' */
+    esc.nr    = 0x1000u;     /* TOPAZGPU_NR_VERSION */
+    esc.size  = (unsigned)sizeof(ver);
+    if (dby_fb_escape(device, &esc, (UINT)sizeof(esc)) && esc.ret == 0) {
+        memcpy(&ver, esc.data, sizeof(ver));
+        if (ver.major > 2 ||
+            (ver.major == 2 && (ver.minor > 0 || ver.patch >= 9))) {
+            device->dby_async_dflp = TRUE;
+        }
+    }
+    A740_INFO("DBY-FB: async direct-flip fence supported=%d (ver=%d.%d.%d)",
+              (int)device->dby_async_dflp, ver.major, ver.minor, ver.patch);
+    return device->dby_async_dflp;
+}
+
+static UINT dby_mpo_chain_len(A740D11Device *device, A740D11Resource *first_res) {
+    UINT chain_len = device->base.lastFlipChainLength;
+    if (first_res && first_res->base.hKMAllocation != 0u) {
+        if (device->base.presentLockInit)
+            EnterCriticalSection(&device->base.presentLock);
+        BOOL seen = FALSE;
+        for (UINT i = 0u; i < device->recent_primary_count; i++) {
+            if (device->recent_primary_allocs[i] == first_res->base.hKMAllocation) {
+                seen = TRUE;
+                break;
+            }
+        }
+        if (!seen && device->recent_primary_count < 4u) {
+            device->recent_primary_allocs[device->recent_primary_count++] = first_res->base.hKMAllocation;
+        }
+        if (device->recent_primary_count > chain_len)
+            chain_len = device->recent_primary_count;
+        if (device->base.presentLockInit)
+            LeaveCriticalSection(&device->base.presentLock);
+    }
+    return chain_len;
+}
+
+static BOOL dby_can_direct_flip_async(A740D11Device *device, A740D11Resource *src) {
     if (!device || !src || !src->base.IsPresentable || !src->base.pResource)
         return FALSE;
+    if (!dby_probe_async_dflp(device))
+        return FALSE;
+    if (device->dby_direct_flip_disabled || device->dby_fb_state <= 0 || device->dby_fb_rot != 1u)
+        return FALSE;
+    if (!device->base.presentLockInit || !device->base.presentFenceReady ||
+        device->base.presentFenceDisabled || !device->base.pPresentFence ||
+        !device->base.pCtx4 || !device->base.pCtx1 || !device->base.pDev1)
+        return FALSE;
+    if (src->base.Width != device->dby_fb_w || src->base.Height != device->dby_fb_h)
+        return FALSE;
+    if (src->gop_mapped) {
+        if (src->gop_offset != 0 || src->gop_pitch != device->dby_fb_w * 4u ||
+            (((uintptr_t)src->gop_mapped) & 0xFFFull) != 0u)
+            return FALSE;
+    } else if (src->vk_memory == VK_NULL_HANDLE || src->vk_image == VK_NULL_HANDLE) {
+        return FALSE;
+    }
+    /* 0x0541: Strict 3+ buffer requirement — 2-buffer swapchains stay synchronous so DWM never
+     * overwrites the live scanout buffer. */
+    if (dby_mpo_chain_len(device, src) < 3u)
+        return FALSE;
+    return TRUE;
+}
+
+static BOOL dby_gpu_present_primary(A740D11Device *device, A740D11Resource *src,
+                                    BOOL single_plane_synced, BOOL async_fence) {
+    if (!device || !src || !src->base.IsPresentable || !src->base.pResource)
+        return FALSE;
+    /* 0x053F/0x0549 (U-C2): Reuse the caller's completed sync for single-plane direct scanout
+     * even before lazy gop_mapped initialization so frame 0 never waits twice on GPU sync. */
+    const BOOL reuse_sync = single_plane_synced && device->dby_fb_state > 0 &&
+        device->base.presentLockInit && device->base.presentFenceReady &&
+        !device->base.presentFenceDisabled && device->base.pPresentFence && device->base.pCtx4 &&
+        device->base.pCtx1 && device->base.pDev1;
     if (!dby_fb_gpu_init(device))
         return FALSE;
 
+    /* 0x054A (U-C1): Query EROT only on first frame or source dimension change (no periodic polling). */
     if (device->dby_fb_rot == 0u ||
         src->base.Width != device->dby_fb_last_src_w ||
-        src->base.Height != device->dby_fb_last_src_h ||
-        (device->dby_fb_frame_cnt & 127u) == 0u) {
+        src->base.Height != device->dby_fb_last_src_h) {
         struct dby_elish_escape_rot rq;
         memset(&rq, 0, sizeof(rq));
         rq.magic = DBY_ELISH_ESCAPE_ROT_MAGIC;
@@ -632,45 +849,48 @@ static BOOL dby_gpu_present_primary(A740D11Device *device, A740D11Resource *src)
             (((uintptr_t)src->gop_mapped) & 0xFFFull) == 0u) {
             UINT64 cpu_va = (UINT64)(uintptr_t)src->gop_mapped;
             UINT64 buf_sz = (UINT64)src->gop_pitch * (UINT64)src->base.Height;
-            if (use_async) {
-                WaitForSingleObject(device->dby_flip_done_ev, 500u);
-                UINT64 sig_val = 0ULL;
-                HRESULT bhr = E_FAIL;
-                if (device->base.presentLockInit)
-                    EnterCriticalSection(&device->base.presentLock);
-                sig_val = ++device->base.presentFenceValue;
-                bhr = ID3D11DeviceContext4_Signal(device->base.pCtx4, device->base.pPresentFence, sig_val);
-                if (SUCCEEDED(bhr)) {
-                    if (!device->base.pDev1 ||
-                        FAILED(DXVK_IDXGIVkInteropDevice1_FlushRenderingCommands(device->base.pDev1))) {
-                        ID3D11DeviceContext1_Flush(device->base.pCtx1);
-                    }
-                }
-                if (device->base.presentLockInit)
-                    LeaveCriticalSection(&device->base.presentLock);
-                if (SUCCEEDED(bhr)) {
-                    device->dby_flip_pending_fence     = sig_val;
-                    device->dby_flip_pending_is_direct = TRUE;
-                    device->dby_flip_pending_cpu_va    = cpu_va;
-                    device->dby_flip_pending_size      = buf_sz;
-                    ResetEvent(device->dby_flip_done_ev);
-                    SetEvent(device->dby_flip_kick_ev);
+            /* 0x0530: Synchronously wait for GPU rendering to finish and arm DPU CTL_FLUSH
+             * BEFORE pfnPresentCb notifies dxgkrnl. Because PrimarySegment==0 (PrimaryAddress==0),
+             * dxgkrnl retires the previous front buffer on the very next VSync after pfnPresentCb;
+             * async dby_flip_thread let dxgkrnl run 1 frame ahead of DPU, releasing the active
+             * scanout BO back to DWM mid-scanout and causing swipe flicker. */
+            /* 0x0542: On KMD >= 2.0.6, async_fence uses DPIN (pin+bind only, ZERO DPU register
+             * writes in DdiEscape). Hardware SRC0_ADDR + CTL_FLUSH is written ONLY inside
+             * VidSch-ordered EgSetVidPnSourceAddressWithMultiPlaneOverlay3 after GPU completion,
+             * matching Xiaomi Pad 6S Pro and eliminating DFLP->MPO3 out-of-order flicker. */
+            if (async_fence) {
+                /* Keep DPIN per-frame: KMD's O(1) cache-hit path snapshots cross-node RenderSeq
+                 * into al->DirectFence and automatically re-pins after D3->D0 wake. */
+                struct dby_elish_escape_direct_pin dp;
+                memset(&dp, 0, sizeof(dp));
+                dp.magic    = DBY_ELISH_ESCAPE_DIRECT_PIN_MAGIC;
+                dp.width    = device->dby_fb_w;
+                dp.height   = device->dby_fb_h;
+                dp.pitch    = src->gop_pitch;
+                dp.km_alloc = (unsigned int)src->base.hKMAllocation;
+                dp.cpu_va   = cpu_va;
+                dp.size     = buf_sz;
+                if (dby_fb_escape(device, &dp, (UINT)sizeof(dp)) && dp.status != 0u) {
+                    device->dby_direct_flip_count++;
                     return TRUE;
                 }
-            } else if (SUCCEEDED(a740_sync_gpu_paced(device, 0u))) {
+                /* 0x0545 (S5): Do NOT permanently kill DirectFlip on a single transient DPIN miss. */
+                (void)a740_sync_gpu_paced(device, 0u);
+            } else if (reuse_sync || SUCCEEDED(a740_sync_gpu_paced(device, 0u))) {
                 struct dby_elish_escape_direct_flip df;
                 memset(&df, 0, sizeof(df));
                 df.magic  = DBY_ELISH_ESCAPE_DIRECT_FLIP_MAGIC;
                 df.width  = device->dby_fb_w;
                 df.height = device->dby_fb_h;
                 df.pitch  = src->gop_pitch;
+                df.flags  = 0u;
                 df.cpu_va = cpu_va;
                 df.size   = buf_sz;
                 if (dby_fb_escape(device, &df, (UINT)sizeof(df)) && df.status != 0u) {
-                    device->dby_direct_flip_count++;
+                    InterlockedIncrement((volatile LONG *)&device->dby_direct_flip_count);
                     return TRUE;
                 }
-                device->dby_direct_flip_disabled = TRUE;
+                /* 0x0547 (U-H2): Do NOT permanently disable DirectFlip on a single transient DFLP miss. */
             }
         }
     }
@@ -680,13 +900,18 @@ static BOOL dby_gpu_present_primary(A740D11Device *device, A740D11Resource *src)
     QueryPerformanceCounter(&q0);
 
     if (use_async) {
-        /* Wait for previous frame's MDP flip to complete so fb[back] is free to overwrite,
-         * overlapping CPU recording of frame N+1 with GPU render+blit+flip of frame N. */
-        WaitForSingleObject(device->dby_flip_done_ev, 500u);
+        if (device->dby_fb_count < 3u) {
+            /* With < 3 FB buffers, drain previous flip so fb[back] is free to overwrite */
+            WaitForSingleObject(device->dby_flip_idle_ev, 500u);
+        } else if (device->dby_flip_space_ev) {
+            WaitForSingleObject(device->dby_flip_space_ev, 500u);
+        }
     }
     QueryPerformanceCounter(&q3); /* q3 - q0 = VSync flip-wait time; q1 - q3 = actual blit submit time */
 
-    UINT back = (device->dby_fb_count > 1u) ? ((device->dby_fb_front + 1u) % device->dby_fb_count) : 0u;
+    UINT back = (device->dby_fb_count >= 3u && use_async)
+        ? (device->dby_fb_next_back % device->dby_fb_count)
+        : ((device->dby_fb_count > 1u) ? ((device->dby_fb_front + 1u) % device->dby_fb_count) : 0u);
     A740D11Resource *fb = device->dby_fb_res[back];
     if (!fb || !fb->base.pResource)
         return FALSE;
@@ -725,11 +950,9 @@ static BOOL dby_gpu_present_primary(A740D11Device *device, A740D11Resource *src)
             return FALSE;
 
         QueryPerformanceCounter(&q1);
-        device->dby_flip_pending_fence     = sig_val;
-        device->dby_flip_pending_is_direct = FALSE;
-        device->dby_flip_pending_buf       = back;
-        ResetEvent(device->dby_flip_done_ev);
-        SetEvent(device->dby_flip_kick_ev);
+        if (device->dby_fb_count >= 3u)
+            device->dby_fb_next_back = (back + 1u) % device->dby_fb_count;
+        dby_flip_enqueue(device, sig_val, back, FALSE, 0ULL, 0ULL);
         QueryPerformanceCounter(&q2);
     } else {
         if (device->base.presentLockInit)
@@ -863,6 +1086,35 @@ static void dby_gop_present_primary(
     (void)device->base.KTCallbacks.pfnEscapeCb(device->base.pAdapter->hRTAdapter.handle, &cb);
 }
 
+/* 0x055A: app -> compositor handoff.  After pfnPresentCb accepted this presentable surface, tell
+ * the KMD which allocation was handed to DWM: it stamps PresentedDwmSubmitSeq = g_DwmSubmitSeq
+ * and RedirectedActive = 1, so this process's next WAIT_SCANOUT_IDLE (which Edge-on-GPU does send,
+ * ~60/s, confirmed by g_WaitScanCallerNonDwm in 0x0559) enters EgWaitDwmComposeIdle (1.2).
+ * KMD skips DWM's own presents (EgProcCurrentIsCompositor).  The escape is only a few hundred
+ * bytes / no waiting; fire-and-forget, return value ignored. */
+#ifndef TOPAZGPU_NR_MARK_REDIRECTED
+#define TOPAZGPU_NR_MARK_REDIRECTED 0x1009u
+#endif
+static void a740_send_mark_redirected(A740D11Device *device, uint32_t alloc) {
+    if (!device || alloc == 0u || !device->base.pAdapter ||
+        !device->base.pAdapter->hRTAdapter.handle ||
+        !device->base.KTCallbacks.pfnEscapeCb)
+        return;
+    struct { uint32_t handle; uint32_t reserved; } req = { alloc, 0u };
+    struct topazgpu_escape esc;
+    memset(&esc, 0, sizeof(esc));
+    esc.magic = TOPAZGPU_ESC_MAGIC;
+    esc.nr    = TOPAZGPU_NR_MARK_REDIRECTED;
+    esc.size  = (uint32_t)sizeof(req);
+    memcpy(esc.data, &req, sizeof(req));
+    D3DDDICB_ESCAPE cb;
+    memset(&cb, 0, sizeof(cb));
+    cb.hDevice               = device->base.hRTDevice.handle;
+    cb.pPrivateDriverData    = &esc;
+    cb.PrivateDriverDataSize = sizeof(esc);
+    (void)device->base.KTCallbacks.pfnEscapeCb(device->base.pAdapter->hRTAdapter.handle, &cb);
+}
+
 /* =========================================================================
  * DXGI Present / Present1
  * ========================================================================= */
@@ -934,17 +1186,37 @@ static HRESULT a740_dxgi_present_common(
                   run_ahead, chain_len, src->base.IsPresentable ? 1 : 0);
     }
 
-    /* DBY-W09 Phase 4: Prefer zero-CPU-copy GPU rotated blit into ELISH_FB_GPU_VA +
-     * MDP hardware double-buffer flip; fall back to CPU UEFI GOP escape ('EPRS') if unavailable. */
+    /* DBY-W09 Phase 5 (0x0530): Present/arm DPU CTL_FLUSH BEFORE pfnPresentCb so GPU work is
+     * 100% finished and hardware DPU is armed for the exact next VSync before dxgkrnl tracks
+     * the flip, preventing dxgkrnl from releasing the active scanout BO back to DWM early. */
     HRESULT hr = S_OK;
-    if (src->base.IsPresentable && dst == NULL && src->vk_memory != VK_NULL_HANDLE) {
-        if (!dby_gpu_present_primary(device, src)) {
+    /* 0x0533: With DirectFlip=1 in KMD, DXGI marks windowed/borderless FlipModel app swapchains
+     * with pPrimaryDesc != NULL and DXGI_DDI_PRIMARY_OPTIONAL (0x1). Their Present1 calls only
+     * hand frames to DWM for composition and must NEVER directly flip the hardware DPU via
+     * ELISH_EFLP (otherwise apps race with DWM's ELISH_DFLP and flash unrotated portrait frames).
+     * Only non-optional primaries (DWM Present1 fallback or true FSE) drive scanout here; DWM
+     * itself scans out promoted DirectFlip/MPO planes via a740_dxgi_present_mpo/mpo1. */
+    BOOL is_primary_present = (src->base.IsPresentable &&
+                               !src->is_optional_primary &&
+                               dst == NULL &&
+                               src->vk_memory != VK_NULL_HANDLE) ? TRUE : FALSE;
+    if (is_primary_present) {
+        if (!dby_gpu_present_primary(device, src, FALSE, FALSE)) {
             hr = a740_sync_gpu_paced(device, 0u);
             if (SUCCEEDED(hr))
                 dby_gop_present_primary(device, src, dirty_rects, dirty_count);
         }
     } else {
         hr = a740_sync_gpu_paced(device, run_ahead);
+    }
+    /* 0x055I (R3): For redirected app surfaces, drain DXVK's submission queue into KMD
+     * AND publish MARK_REDIRECTED (causal watermark + DWM baseline) BEFORE pfnPresentCb
+     * wakes DWM, closing both the Node 2/Node 0 race and the baseline=K false-timeout window. */
+    if (SUCCEEDED(hr) && !is_primary_present &&
+        src->base.IsPresentable && src->base.hKMAllocation != 0u) {
+        if (run_ahead != 0u && device->base.pDev1)
+            (void)DXVK_IDXGIVkInteropDevice1_SyncSubmissionQueue(device->base.pDev1);
+        a740_send_mark_redirected(device, (uint32_t)src->base.hKMAllocation);
     }
     if (SUCCEEDED(hr) && device->base.pfnPresentCb) {
         if (device->base.presentLockInit)
@@ -1659,6 +1931,10 @@ HRESULT APIENTRY a740_dxgi_query_resource_residency(DXGI_DDI_ARG_QUERYRESOURCERE
 #define TOPAZGPU_NR_WAIT_SCANOUT_IDLE 0x1005u
 #endif
 
+/* 0x0557: The second argument is a WDDM allocation handle (res->base.hKMAllocation, a
+ * D3DKMT_HANDLE), NOT the Turnip KMT global-share gem_bo.  The DBY KMD resolves it via
+ * DxgkCbAcquireHandleData(DXGK_HANDLE_ALLOCATION) and waits until that allocation is no
+ * longer scanned out / pending.  The parameter name and ABI are kept for compatibility. */
 void a740_wait_scanout_idle(A740D11Device *device, uint32_t gem_bo, uint32_t timeout_ms) {
     if (!device || gem_bo == 0u || !device->base.pAdapter ||
         !device->base.pAdapter->hRTAdapter.handle ||
@@ -1710,7 +1986,7 @@ HRESULT APIENTRY a740_dxgi_rotate_resource_identities(DXGI_DDI_ARG_ROTATE_RESOUR
     last->base.pViewList   = views;
     A740D11Resource *new_back = (A740D11Resource *)(uintptr_t)pArgs->pResources[0];
     if (new_back) {
-        new_back->needs_scanout_wait = (new_back->gem_bo != 0u) ? TRUE : FALSE;
+        new_back->needs_scanout_wait = (new_back->base.hKMAllocation != 0u) ? TRUE : FALSE;
         if (device->wsi_shell_mode && device->wsi_shell) {
             InterlockedExchange((volatile LONG *)&device->wsi_shell->current_slot, (LONG)new_back->wsi_slot);
         }
@@ -1863,11 +2139,10 @@ HRESULT APIENTRY a740_dxgi_get_mpo_caps(DXGI_DDI_ARG_GETMULTIPLANEOVERLAYCAPS *p
         return E_INVALIDARG;
     memset(&pArgs->MultiplaneOverlayCaps, 0, sizeof(pArgs->MultiplaneOverlayCaps));
     if (pArgs->VidPnSourceId == 0u) {
-        /* SM8550 DPU 9.0 Target 0: 4 SSPP pairs = Group 0 (VIG0+1: YUV/Scaled) + Group 1 (DMA0..5: 3x 1:1 RGB) */
-        pArgs->MultiplaneOverlayCaps.MaxPlanes           = 4u;
+        /* SM8250 DPU 6.0 Target 0: 3 SSPP pairs = Group 0 (VIG0+1: YUV/Scaled) + Group 1 (DMA0..3: 2x 1:1 RGB) */
+        pArgs->MultiplaneOverlayCaps.MaxPlanes           = 3u;
         pArgs->MultiplaneOverlayCaps.NumCapabilityGroups = 2u;
     } else {
-        /* Target 1 (External DP on VIG2+VIG3): honest single-plane */
         pArgs->MultiplaneOverlayCaps.MaxPlanes           = 1u;
         pArgs->MultiplaneOverlayCaps.NumCapabilityGroups = 1u;
     }
@@ -1879,7 +2154,7 @@ HRESULT APIENTRY a740_dxgi_get_mpo_group_caps(DXGI_DDI_ARG_GETMULTIPLANEOVERLAYG
         return E_INVALIDARG;
     memset(&pArgs->MultiplaneOverlayGroupCaps, 0, sizeof(pArgs->MultiplaneOverlayGroupCaps));
     if (pArgs->VidPnSourceId == 0u && pArgs->GroupIndex == 0u) {
-        /* Group 0: VIG0+VIG1 (RGB + YUV NV12 + QSEED4 bilinear scaling 0.25x..8.0x) */
+        /* Group 0: VIG0+VIG1 (RGB + YUV NV12 + QSEED3L bilinear scaling 0.25x..8.0x) */
         pArgs->MultiplaneOverlayGroupCaps.NumPlanes        = 1u;
         pArgs->MultiplaneOverlayGroupCaps.MaxStretchFactor = 8.0f;
         pArgs->MultiplaneOverlayGroupCaps.MaxShrinkFactor  = 0.25f;
@@ -1888,8 +2163,8 @@ HRESULT APIENTRY a740_dxgi_get_mpo_group_caps(DXGI_DDI_ARG_GETMULTIPLANEOVERLAYG
             DXGI_DDI_MULTIPLANE_OVERLAY_FEATURE_CAPS_YUV |
             DXGI_DDI_MULTIPLANE_OVERLAY_FEATURE_CAPS_BILINEAR_FILTER;
     } else if (pArgs->VidPnSourceId == 0u && pArgs->GroupIndex == 1u) {
-        /* Group 1: DMA0+1, DMA2+3, DMA4+5 (3x 1:1 RGB/BGRA/RGBA + Premultiplied Alpha) */
-        pArgs->MultiplaneOverlayGroupCaps.NumPlanes        = 3u;
+        /* Group 1: DMA0+1, DMA2+3 (2x 1:1 RGB/BGRA/RGBA + Premultiplied Alpha) */
+        pArgs->MultiplaneOverlayGroupCaps.NumPlanes        = 2u;
         pArgs->MultiplaneOverlayGroupCaps.MaxStretchFactor = 1.0f;
         pArgs->MultiplaneOverlayGroupCaps.MaxShrinkFactor  = 1.0f;
         pArgs->MultiplaneOverlayGroupCaps.OverlayCaps      =
@@ -1913,7 +2188,7 @@ HRESULT APIENTRY a740_dxgi_check_mpo_support(DXGI_DDI_ARG_CHECKMULTIPLANEOVERLAY
     if (!pArgs)
         return E_INVALIDARG;
     pArgs->Supported = FALSE;
-    if (pArgs->NumPlaneInfo == 0u || pArgs->NumPlaneInfo > 4u || !pArgs->pPlaneInfo)
+    if (pArgs->NumPlaneInfo == 0u || pArgs->NumPlaneInfo > 3u || !pArgs->pPlaneInfo)
         return S_OK;
     if (pArgs->VidPnSourceId != 0u && pArgs->NumPlaneInfo > 1u)
         return S_OK;
@@ -1950,33 +2225,156 @@ HRESULT APIENTRY a740_dxgi_check_mpo_support(DXGI_DDI_ARG_CHECKMULTIPLANEOVERLAY
     return S_OK;
 }
 
-static UINT a740_dxgi_mpo_compute_run_ahead(A740D11Device *device, A740D11Resource *first_res) {
-    UINT chain_len = device->base.lastFlipChainLength;
-    if (first_res && first_res->base.hKMAllocation != 0u) {
-        if (device->base.presentLockInit)
-            EnterCriticalSection(&device->base.presentLock);
-        BOOL seen = FALSE;
-        for (UINT i = 0u; i < device->recent_primary_count; i++) {
-            if (device->recent_primary_allocs[i] == first_res->base.hKMAllocation) {
-                seen = TRUE;
-                break;
+#define DBY_ELISH_ESCAPE_MPO3_MAGIC 0x334F504Du
+#define DBY_ELISH_MPO3_MAX_PLANES   3u
+struct dby_elish_escape_mpo3_plane {
+    UINT64 cpu_va;
+    UINT64 size;
+    UINT   pitch;
+    UINT   format;
+    UINT   layer_index;
+    UINT   alpha_blend;
+    INT    src_l, src_t, src_r, src_b;
+    INT    dst_l, dst_t, dst_r, dst_b;
+};
+struct dby_elish_escape_mpo3 {
+    UINT magic;
+    UINT plane_count;
+    UINT flags;
+    UINT status;
+    struct dby_elish_escape_mpo3_plane planes[DBY_ELISH_MPO3_MAX_PLANES];
+};
+
+static UINT dby_dxgi_to_d3d_fmt(DXGI_FORMAT f) {
+    switch (f) {
+    case DXGI_FORMAT_B8G8R8A8_UNORM:
+    case DXGI_FORMAT_B8G8R8A8_UNORM_SRGB: return 21u;  /* A8R8G8B8 */
+    case DXGI_FORMAT_B8G8R8X8_UNORM:
+    case DXGI_FORMAT_B8G8R8X8_UNORM_SRGB: return 22u;  /* X8R8G8B8 */
+    case DXGI_FORMAT_R8G8B8A8_UNORM:
+    case DXGI_FORMAT_R8G8B8A8_UNORM_SRGB: return 32u;  /* A8B8G8R8 */
+    case DXGI_FORMAT_R10G10B10A2_UNORM:   return 31u;  /* A2B10G10R10 (0x054A U-H1: HDR10/10-bit) */
+    case DXGI_FORMAT_R16G16B16A16_FLOAT:  return 113u; /* A16B16G16R16F (0x054A U-H1: FP16 scRGB) */
+    default:                              return 0u;   /* unsupported: fall back safely */
+    }
+}
+
+static BOOL dby_ensure_plane_mapped(A740D11Device *device, A740D11Resource *r) {
+    if (!device || !r || r->vk_memory == VK_NULL_HANDLE || r->vk_image == VK_NULL_HANDLE ||
+        !device->vk_dev || !device->vk_MapMemory || !device->vk_GetImageSubresourceLayout)
+        return FALSE;
+    if (!r->gop_mapped) {
+        VkImageSubresource sub = { VK_IMAGE_ASPECT_COLOR_BIT, 0u, 0u };
+        VkSubresourceLayout lay;
+        memset(&lay, 0, sizeof(lay));
+        device->vk_GetImageSubresourceLayout(device->vk_dev, r->vk_image, &sub, &lay);
+        if (lay.offset == 0 && lay.rowPitch >= (VkDeviceSize)r->base.Width * 4u) {
+            void *mapped = NULL;
+            if (device->vk_MapMemory(device->vk_dev, r->vk_memory, 0, VK_WHOLE_SIZE, 0, &mapped) == VK_SUCCESS && mapped) {
+                r->gop_mapped = mapped;
+                r->gop_pitch  = (UINT)lay.rowPitch;
+                r->gop_offset = lay.offset;
             }
         }
-        if (!seen && device->recent_primary_count < 4u) {
-            device->recent_primary_allocs[device->recent_primary_count++] = first_res->base.hKMAllocation;
-        }
-        if (device->recent_primary_count > chain_len)
-            chain_len = device->recent_primary_count;
-        if (device->base.presentLockInit)
-            LeaveCriticalSection(&device->base.presentLock);
     }
-    if (chain_len >= 2u) {
-        UINT run_ahead = chain_len - 1u;
-        if (run_ahead > TRITON_PRESENT_MAX_AHEAD - 1u)
-            run_ahead = TRITON_PRESENT_MAX_AHEAD - 1u;
+    return (r->gop_mapped && r->gop_offset == 0 && (((uintptr_t)r->gop_mapped) & 0xFFFull) == 0u) ? TRUE : FALSE;
+}
+
+#if 0 /* 0x0555: Retired legacy UMD MPO3 escape commit; KMD EgSetVidPnSourceAddressWithMultiPlaneOverlay3 is now sole HW writer. */
+static BOOL dby_mpo3_commit_planes_mpo(A740D11Device *device, const DXGI_DDI_ARG_PRESENTMULTIPLANEOVERLAY *pArgs) {
+    if (!device || device->dby_fb_rot != 1u)
+        return FALSE;
+    struct dby_elish_escape_mpo3 esc;
+    memset(&esc, 0, sizeof(esc));
+    esc.magic = DBY_ELISH_ESCAPE_MPO3_MAGIC;
+    UINT out_cnt = 0u;
+    for (UINT i = 0u; i < pArgs->PresentPlaneCount && out_cnt < DBY_ELISH_MPO3_MAX_PLANES; i++) {
+        if (!pArgs->pPresentPlanes[i].Enabled || !pArgs->pPresentPlanes[i].hResource)
+            continue;
+        if (pArgs->pPresentPlanes[i].PlaneAttributes.Rotation != DXGI_DDI_MODE_ROTATION_IDENTITY)
+            return FALSE;
+        A740D11Resource *r = (A740D11Resource *)(uintptr_t)pArgs->pPresentPlanes[i].hResource;
+        UINT d3d_fmt = dby_dxgi_to_d3d_fmt(r->base.Format);
+        if (d3d_fmt == 0u || !dby_ensure_plane_mapped(device, r))
+            return FALSE;
+        struct dby_elish_escape_mpo3_plane *dp = &esc.planes[out_cnt++];
+        dp->cpu_va      = (UINT64)(uintptr_t)r->gop_mapped;
+        dp->size        = (UINT64)r->gop_pitch * (UINT64)r->base.Height;
+        dp->pitch       = r->gop_pitch;
+        dp->format      = d3d_fmt;
+        dp->layer_index = i;
+        dp->alpha_blend = (pArgs->pPresentPlanes[i].PlaneAttributes.Blend & 1u) ? 1u : 0u;
+        dp->src_l       = pArgs->pPresentPlanes[i].PlaneAttributes.SrcRect.left;
+        dp->src_t       = pArgs->pPresentPlanes[i].PlaneAttributes.SrcRect.top;
+        dp->src_r       = pArgs->pPresentPlanes[i].PlaneAttributes.SrcRect.right;
+        dp->src_b       = pArgs->pPresentPlanes[i].PlaneAttributes.SrcRect.bottom;
+        dp->dst_l       = pArgs->pPresentPlanes[i].PlaneAttributes.DstRect.left;
+        dp->dst_t       = pArgs->pPresentPlanes[i].PlaneAttributes.DstRect.top;
+        dp->dst_r       = pArgs->pPresentPlanes[i].PlaneAttributes.DstRect.right;
+        dp->dst_b       = pArgs->pPresentPlanes[i].PlaneAttributes.DstRect.bottom;
+    }
+    if (out_cnt < 2u)
+        return FALSE;
+    esc.plane_count = out_cnt;
+    return (dby_fb_escape(device, &esc, (UINT)sizeof(esc)) && esc.status != 0u) ? TRUE : FALSE;
+}
+
+static BOOL dby_mpo3_commit_planes_mpo1(A740D11Device *device, const DXGI_DDI_ARG_PRESENTMULTIPLANEOVERLAY1 *pArgs) {
+    if (!device || device->dby_fb_rot != 1u)
+        return FALSE;
+    struct dby_elish_escape_mpo3 esc;
+    memset(&esc, 0, sizeof(esc));
+    esc.magic = DBY_ELISH_ESCAPE_MPO3_MAGIC;
+    UINT out_cnt = 0u;
+    for (UINT i = 0u; i < pArgs->PresentPlaneCount && out_cnt < DBY_ELISH_MPO3_MAX_PLANES; i++) {
+        if (!pArgs->pPresentPlanes[i].Enabled || !pArgs->pPresentPlanes[i].hResource)
+            continue;
+        if (pArgs->pPresentPlanes[i].PlaneAttributes.Rotation != DXGI_DDI_MODE_ROTATION_IDENTITY)
+            return FALSE;
+        A740D11Resource *r = (A740D11Resource *)(uintptr_t)pArgs->pPresentPlanes[i].hResource;
+        UINT d3d_fmt = dby_dxgi_to_d3d_fmt(r->base.Format);
+        if (d3d_fmt == 0u || !dby_ensure_plane_mapped(device, r))
+            return FALSE;
+        struct dby_elish_escape_mpo3_plane *dp = &esc.planes[out_cnt++];
+        dp->cpu_va      = (UINT64)(uintptr_t)r->gop_mapped;
+        dp->size        = (UINT64)r->gop_pitch * (UINT64)r->base.Height;
+        dp->pitch       = r->gop_pitch;
+        dp->format      = d3d_fmt;
+        dp->layer_index = i;
+        dp->alpha_blend = (pArgs->pPresentPlanes[i].PlaneAttributes.Blend & 1u) ? 1u : 0u;
+        dp->src_l       = pArgs->pPresentPlanes[i].PlaneAttributes.SrcRect.left;
+        dp->src_t       = pArgs->pPresentPlanes[i].PlaneAttributes.SrcRect.top;
+        dp->src_r       = pArgs->pPresentPlanes[i].PlaneAttributes.SrcRect.right;
+        dp->src_b       = pArgs->pPresentPlanes[i].PlaneAttributes.SrcRect.bottom;
+        dp->dst_l       = pArgs->pPresentPlanes[i].PlaneAttributes.DstRect.left;
+        dp->dst_t       = pArgs->pPresentPlanes[i].PlaneAttributes.DstRect.top;
+        dp->dst_r       = pArgs->pPresentPlanes[i].PlaneAttributes.DstRect.right;
+        dp->dst_b       = pArgs->pPresentPlanes[i].PlaneAttributes.DstRect.bottom;
+    }
+    if (out_cnt < 2u)
+        return FALSE;
+    esc.plane_count = out_cnt;
+    return (dby_fb_escape(device, &esc, (UINT)sizeof(esc)) && esc.status != 0u) ? TRUE : FALSE;
+}
+#endif
+
+/* 0x055G: Restore async run_ahead=1 for DWM MPO present now that 0x055E (node split) +
+ * 0x055F (deferred paging / Segment 0 PT) + submission-queue barrier before DPIN are active.
+ * DBY_DWM_FORCE_FULLSYNC=1 is a zero-reboot escape hatch back to 0x055D2b full sync. */
+static UINT a740_dwm_fullsync_override(UINT run_ahead) {
+    const char *e;
+    if (run_ahead == 0u)
         return run_ahead;
-    }
-    return 1u;
+    e = getenv("DBY_DWM_FORCE_FULLSYNC");
+    if (e != NULL && e[0] == '1')
+        return 0u;
+    return run_ahead;
+}
+
+static UINT a740_dxgi_mpo_compute_run_ahead(A740D11Device *device, A740D11Resource *first_res) {
+    /* 0x0541: Hard-cap run_ahead to 1 on 3+ buffer swapchains (0 on 2-buffer chains) to prevent
+     * flooding the single GPU ring and doubling batch duration (b8Avg). */
+    return (dby_mpo_chain_len(device, first_res) >= 3u) ? 1u : 0u;
 }
 
 HRESULT APIENTRY a740_dxgi_present_mpo(DXGI_DDI_ARG_PRESENTMULTIPLANEOVERLAY *pArgs) {
@@ -2004,8 +2402,15 @@ HRESULT APIENTRY a740_dxgi_present_mpo(DXGI_DDI_ARG_PRESENTMULTIPLANEOVERLAY *pA
 
     if (device->dxgi_callbacks && device->dxgi_callbacks->pfnPresentMultiplaneOverlayCb) {
         InterlockedIncrement(&device->base.presentInFlight);
-        UINT run_ahead = a740_dxgi_mpo_compute_run_ahead(device, first_res);
+        BOOL async_dflp = (enabled_cnt == 1u && dby_can_direct_flip_async(device, first_res));
+        UINT run_ahead = (async_dflp || enabled_cnt >= 2u) ? a740_dxgi_mpo_compute_run_ahead(device, first_res) : 0u;
+        run_ahead = a740_dwm_fullsync_override(run_ahead);   /* 0x055G: async default, env=1 fullsync */
         HRESULT hr = a740_sync_gpu_paced(device, run_ahead);
+        if (SUCCEEDED(hr) && enabled_cnt == 1u && first_res) {
+            if (run_ahead != 0u && device->base.pDev1)
+                (void)DXVK_IDXGIVkInteropDevice1_SyncSubmissionQueue(device->base.pDev1);
+            (void)dby_gpu_present_primary(device, first_res, TRUE, async_dflp);
+        }
         if (SUCCEEDED(hr)) {
             if (device->base.presentLockInit)
                 EnterCriticalSection(&device->base.kmCtxLock);
@@ -2035,6 +2440,8 @@ HRESULT APIENTRY a740_dxgi_present_mpo(DXGI_DDI_ARG_PRESENTMULTIPLANEOVERLAY *pA
         }
         InterlockedDecrement(&device->base.presentInFlight);
         if (SUCCEEDED(hr)) {
+            /* 0x0547 (U-C3): Advance estd_present_seq in MPO mode so CPU-fallback ESTD GDI updates. */
+            device->estd_present_seq++;
             if (device->retired_count > 0u)
                 a740_reap_retired_vk(device, FALSE);
             tritonPerformAmortizedProcessing(&device->base);
@@ -2081,8 +2488,15 @@ HRESULT APIENTRY a740_dxgi_present_mpo1(DXGI_DDI_ARG_PRESENTMULTIPLANEOVERLAY1 *
         InterlockedIncrement(&device->base.presentInFlight);
         HRESULT hr = S_OK;
         if (enabled_cnt > 0u) {
-            UINT run_ahead = a740_dxgi_mpo_compute_run_ahead(device, first_res);
+            BOOL async_dflp = (enabled_cnt == 1u && dby_can_direct_flip_async(device, first_res));
+            UINT run_ahead = (async_dflp || enabled_cnt >= 2u) ? a740_dxgi_mpo_compute_run_ahead(device, first_res) : 0u;
+            run_ahead = a740_dwm_fullsync_override(run_ahead);   /* 0x055G: async default, env=1 fullsync */
             hr = a740_sync_gpu_paced(device, run_ahead);
+            if (SUCCEEDED(hr) && enabled_cnt == 1u && first_res) {
+                if (run_ahead != 0u && device->base.pDev1)
+                    (void)DXVK_IDXGIVkInteropDevice1_SyncSubmissionQueue(device->base.pDev1);
+                (void)dby_gpu_present_primary(device, first_res, TRUE, async_dflp);
+            }
         }
         if (SUCCEEDED(hr)) {
             if (device->base.presentLockInit)
@@ -2127,6 +2541,8 @@ HRESULT APIENTRY a740_dxgi_present_mpo1(DXGI_DDI_ARG_PRESENTMULTIPLANEOVERLAY1 *
         }
         InterlockedDecrement(&device->base.presentInFlight);
         if (SUCCEEDED(hr)) {
+            /* 0x0547 (U-C3): Advance estd_present_seq in MPO mode so CPU-fallback ESTD GDI updates. */
+            device->estd_present_seq++;
             if (device->retired_count > 0u)
                 a740_reap_retired_vk(device, FALSE);
             tritonPerformAmortizedProcessing(&device->base);
@@ -2136,8 +2552,15 @@ HRESULT APIENTRY a740_dxgi_present_mpo1(DXGI_DDI_ARG_PRESENTMULTIPLANEOVERLAY1 *
 
     if (device->dxgi_callbacks && device->dxgi_callbacks->pfnPresentMultiplaneOverlayCb) {
         InterlockedIncrement(&device->base.presentInFlight);
-        UINT run_ahead = a740_dxgi_mpo_compute_run_ahead(device, first_res);
+        BOOL async_dflp = (enabled_cnt == 1u && dby_can_direct_flip_async(device, first_res));
+        UINT run_ahead = (async_dflp || enabled_cnt >= 2u) ? a740_dxgi_mpo_compute_run_ahead(device, first_res) : 0u;
+        run_ahead = a740_dwm_fullsync_override(run_ahead);   /* 0x055G: async default, env=1 fullsync */
         HRESULT hr = a740_sync_gpu_paced(device, run_ahead);
+        if (SUCCEEDED(hr) && enabled_cnt == 1u && first_res) {
+            if (run_ahead != 0u && device->base.pDev1)
+                (void)DXVK_IDXGIVkInteropDevice1_SyncSubmissionQueue(device->base.pDev1);
+            (void)dby_gpu_present_primary(device, first_res, TRUE, async_dflp);
+        }
         if (SUCCEEDED(hr)) {
             if (device->base.presentLockInit)
                 EnterCriticalSection(&device->base.kmCtxLock);
@@ -2167,6 +2590,8 @@ HRESULT APIENTRY a740_dxgi_present_mpo1(DXGI_DDI_ARG_PRESENTMULTIPLANEOVERLAY1 *
         }
         InterlockedDecrement(&device->base.presentInFlight);
         if (SUCCEEDED(hr)) {
+            /* 0x0547 (U-C3): Advance estd_present_seq in MPO mode so CPU-fallback ESTD GDI updates. */
+            device->estd_present_seq++;
             if (device->retired_count > 0u)
                 a740_reap_retired_vk(device, FALSE);
             tritonPerformAmortizedProcessing(&device->base);

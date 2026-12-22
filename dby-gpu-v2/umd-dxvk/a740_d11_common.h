@@ -195,18 +195,30 @@ typedef struct A740D11Device {
     UINT64                   dby_perf_estd_us;
     UINT                     dby_perf_estd_calls;
     volatile LONG            dby_estd_zc_count;
-    /* Async double-buffered MDP flip thread (eliminates synchronous run_ahead=0 stall in DWM) */
+    /* Async non-blocking 4-slot MDP flip queue (eliminates DWM VSync present stall) */
+    CRITICAL_SECTION         dby_flip_lock;
+    BOOL                     dby_flip_lock_init;
     HANDLE                   dby_flip_thread;
     HANDLE                   dby_flip_kick_ev;
-    HANDLE                   dby_flip_done_ev;
+    HANDLE                   dby_flip_space_ev;
+    HANDLE                   dby_flip_idle_ev;
     HANDLE                   dby_flip_fence_ev;
     volatile LONG            dby_flip_stop;
-    UINT64                   dby_flip_pending_fence;
-    UINT                     dby_flip_pending_buf;
+    struct {
+        UINT64 fence;
+        UINT   buf;
+        BOOL   is_direct;
+        UINT64 cpu_va;
+        UINT64 size;
+    }                        dby_flip_q[4];
+    UINT                     dby_flip_q_head;
+    UINT                     dby_flip_q_tail;
+    UINT                     dby_flip_q_count;
+    BOOL                     dby_flip_in_flight;
+    UINT                     dby_fb_next_back;
     BOOL                     dby_direct_flip_disabled;
-    BOOL                     dby_flip_pending_is_direct;
-    UINT64                   dby_flip_pending_cpu_va;
-    UINT64                   dby_flip_pending_size;
+    BOOL                     dby_async_dflp_probed;
+    BOOL                     dby_async_dflp;
     UINT64                   dby_direct_flip_count;
 } A740D11Device;
 
@@ -222,6 +234,7 @@ typedef struct A740D11Resource {
     BOOL            is_optimal_shared;
     BOOL            is_resident;
     BOOL            is_estd_gdi;
+    BOOL            is_optional_primary;
     UINT            estd_pitch;
     ULONGLONG       estd_last_sync_frame;
     void           *estd_shadow;

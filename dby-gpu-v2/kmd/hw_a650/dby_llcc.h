@@ -89,6 +89,14 @@ static BOOLEAN DbyLlcActivateSlice(volatile UCHAR *bcast, ULONG sid)
     return FALSE;
 }
 
+static BOOLEAN g_DbyLlcGpuActive = FALSE;
+static BOOLEAN g_DbyLlcHtwActive = FALSE;
+
+BOOLEAN DbyLlcIsGpuActive(VOID)
+{
+    return g_DbyLlcGpuActive;
+}
+
 static BOOLEAN DbyLlcInitAndActivate(GMU_LOG log, PVOID logContext)
 {
     PHYSICAL_ADDRESS pa;
@@ -134,6 +142,8 @@ static BOOLEAN DbyLlcInitAndActivate(GMU_LOG log, PVOID logContext)
         (gpuActive ? 1u : 0u) | (htwActive ? 2u : 0u));
 
 out:
+    g_DbyLlcGpuActive = gpuActive;
+    g_DbyLlcHtwActive = htwActive;
     if (bcast != NULL) MmUnmapIoSpace((PVOID)bcast, DBY_SZ_LLCC_MMIO);
     if (llcc0 != NULL) MmUnmapIoSpace((PVOID)llcc0, DBY_SZ_LLCC_MMIO);
     return gpuActive;

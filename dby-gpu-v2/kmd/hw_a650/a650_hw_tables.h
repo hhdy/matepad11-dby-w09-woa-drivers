@@ -1,0 +1,128 @@
+/*
+ * a650_hw_tables.h - SM8250 (Adreno 650) CP_PROTECT & HWCG Register Tables
+ *
+ * 1) g_A650Protect[]: Exact 39-entry a650_protect[] from Linux upstream
+ *    drivers/gpu/drm/msm/adreno/a6xx_gpu.c (count_max = 48).
+ *    Entries 0..37 go to CP_PROTECT_REG(0..37); entry 38 (infinite range 0x1f8c0)
+ *    MUST be programmed at CP_PROTECT_REG(47) (A650_CP_PROTECT_REG_BASE + 47).
+ *
+ * 2) g_A650Hwcg[]: Exact 49-entry a650_hwcg[] extracted verbatim from Linux upstream
+ *    drivers/gpu/drm/msm/adreno/a6xx_catalog.c with dword offsets verified against
+ *    drivers/gpu/drm/msm/registers/adreno/a6xx.xml.
+ */
+#pragma once
+
+#include <ntddk.h>
+
+#define A650_CP_PROTECT_CNTL_REG       0x084Fu
+#define A650_CP_PROTECT_CNTL_VALUE     0x0000000Bu
+#define A650_CP_PROTECT_REG_BASE       0x0850u
+#define A650_CP_PROTECT_MAX_SLOTS      48u
+#define A650_CP_PROTECT_INFINITE_SLOT  47u
+
+#define A650_RBBM_CLOCK_CNTL_REG       0x00AEu
+#define A650_RBBM_CLOCK_CNTL_ON        0x8AA8AA82u
+
+typedef struct _A650_REG_PAIR {
+    ULONG Reg;
+    ULONG Val;
+} A650_REG_PAIR;
+
+static const A650_REG_PAIR g_A650Hwcg[] = {
+    { 0x000B0u, 0x02222222u }, /* RBBM_CLOCK_CNTL_SP0 */
+    { 0x000B4u, 0x02222220u }, /* RBBM_CLOCK_CNTL2_SP0 */
+    { 0x000B8u, 0x00000080u }, /* RBBM_CLOCK_DELAY_SP0 */
+    { 0x000BCu, 0x0000F3CFu }, /* RBBM_CLOCK_HYST_SP0 */
+    { 0x000C0u, 0x02222222u }, /* RBBM_CLOCK_CNTL_TP0 */
+    { 0x000C4u, 0x22222222u }, /* RBBM_CLOCK_CNTL2_TP0 */
+    { 0x000C8u, 0x22222222u }, /* RBBM_CLOCK_CNTL3_TP0 */
+    { 0x000CCu, 0x00022222u }, /* RBBM_CLOCK_CNTL4_TP0 */
+    { 0x000D0u, 0x11111111u }, /* RBBM_CLOCK_DELAY_TP0 */
+    { 0x000D4u, 0x11111111u }, /* RBBM_CLOCK_DELAY2_TP0 */
+    { 0x000D8u, 0x11111111u }, /* RBBM_CLOCK_DELAY3_TP0 */
+    { 0x000DCu, 0x00011111u }, /* RBBM_CLOCK_DELAY4_TP0 */
+    { 0x000E0u, 0x77777777u }, /* RBBM_CLOCK_HYST_TP0 */
+    { 0x000E4u, 0x77777777u }, /* RBBM_CLOCK_HYST2_TP0 */
+    { 0x000E8u, 0x77777777u }, /* RBBM_CLOCK_HYST3_TP0 */
+    { 0x000ECu, 0x00077777u }, /* RBBM_CLOCK_HYST4_TP0 */
+    { 0x000F0u, 0x22222222u }, /* RBBM_CLOCK_CNTL_RB0 */
+    { 0x000F4u, 0x01002222u }, /* RBBM_CLOCK_CNTL2_RB0 */
+    { 0x000F8u, 0x00002220u }, /* RBBM_CLOCK_CNTL_CCU0 */
+    { 0x00100u, 0x00040F00u }, /* RBBM_CLOCK_HYST_RB_CCU0 */
+    { 0x00104u, 0x25222022u }, /* RBBM_CLOCK_CNTL_RAC */
+    { 0x00105u, 0x00005555u }, /* RBBM_CLOCK_CNTL2_RAC */
+    { 0x00106u, 0x00000011u }, /* RBBM_CLOCK_DELAY_RAC */
+    { 0x00107u, 0x00445044u }, /* RBBM_CLOCK_HYST_RAC */
+    { 0x00108u, 0x04222222u }, /* RBBM_CLOCK_CNTL_TSE_RAS_RBBM */
+    { 0x00111u, 0x00002222u }, /* RBBM_CLOCK_MODE_VFD */
+    { 0x00114u, 0x00222222u }, /* RBBM_CLOCK_MODE_GPC */
+    { 0x00117u, 0x00000002u }, /* RBBM_CLOCK_DELAY_HLSQ_2 */
+    { 0x0011Bu, 0x00002222u }, /* RBBM_CLOCK_MODE_HLSQ */
+    { 0x00109u, 0x00004000u }, /* RBBM_CLOCK_DELAY_TSE_RAS_RBBM */
+    { 0x00112u, 0x00002222u }, /* RBBM_CLOCK_DELAY_VFD */
+    { 0x00115u, 0x00000200u }, /* RBBM_CLOCK_DELAY_GPC */
+    { 0x0011Cu, 0x00000000u }, /* RBBM_CLOCK_DELAY_HLSQ */
+    { 0x0010Au, 0x00000000u }, /* RBBM_CLOCK_HYST_TSE_RAS_RBBM */
+    { 0x00113u, 0x00000000u }, /* RBBM_CLOCK_HYST_VFD */
+    { 0x00116u, 0x04104004u }, /* RBBM_CLOCK_HYST_GPC */
+    { 0x0011Du, 0x00000000u }, /* RBBM_CLOCK_HYST_HLSQ */
+    { 0x00120u, 0x00000222u }, /* RBBM_CLOCK_CNTL_TEX_FCHE */
+    { 0x00121u, 0x00000111u }, /* RBBM_CLOCK_DELAY_TEX_FCHE */
+    { 0x00122u, 0x00000777u }, /* RBBM_CLOCK_HYST_TEX_FCHE */
+    { 0x0010Bu, 0x22222222u }, /* RBBM_CLOCK_CNTL_UCHE */
+    { 0x00110u, 0x00000004u }, /* RBBM_CLOCK_HYST_UCHE */
+    { 0x0010Fu, 0x00000002u }, /* RBBM_CLOCK_DELAY_UCHE */
+    { 0x00533u, 0x00000182u }, /* RBBM_ISDB_CNT */
+    { 0x00044u, 0x00000000u }, /* RBBM_RAC_THRESHOLD_CNT */
+    { 0x00042u, 0x00000000u }, /* RBBM_SP_HYST_CNT */
+    { 0x00118u, 0x00000222u }, /* RBBM_CLOCK_CNTL_GMU_GX */
+    { 0x00119u, 0x00000111u }, /* RBBM_CLOCK_DELAY_GMU_GX */
+    { 0x0011Au, 0x00000555u }, /* RBBM_CLOCK_HYST_GMU_GX */
+};
+
+#define A6XX_PROTECT_NORDWR(_reg, _len) \
+    ((1u << 31) | (((_len) & 0x3FFFu) << 18) | ((_reg) & 0x3FFFFu))
+#define A6XX_PROTECT_RDONLY(_reg, _len) \
+    ((((_len) & 0x3FFFu) << 18) | ((_reg) & 0x3FFFFu))
+
+static const ULONG g_A650Protect[] = {
+    A6XX_PROTECT_RDONLY(0x00000u, 0x04ffu),
+    A6XX_PROTECT_RDONLY(0x00501u, 0x0005u),
+    A6XX_PROTECT_RDONLY(0x0050bu, 0x02f4u),
+    A6XX_PROTECT_NORDWR(0x0050eu, 0x0000u),
+    A6XX_PROTECT_NORDWR(0x00510u, 0x0000u),
+    A6XX_PROTECT_NORDWR(0x00534u, 0x0000u),
+    A6XX_PROTECT_NORDWR(0x00800u, 0x0082u),
+    A6XX_PROTECT_NORDWR(0x008a0u, 0x0008u),
+    A6XX_PROTECT_NORDWR(0x008abu, 0x0024u),
+    A6XX_PROTECT_RDONLY(0x008d0u, 0x00bcu),
+    A6XX_PROTECT_NORDWR(0x00900u, 0x004du),
+    A6XX_PROTECT_NORDWR(0x0098du, 0x0272u),
+    A6XX_PROTECT_NORDWR(0x00e00u, 0x0001u),
+    A6XX_PROTECT_NORDWR(0x00e03u, 0x000cu),
+    A6XX_PROTECT_NORDWR(0x03c00u, 0x00c3u),
+    A6XX_PROTECT_RDONLY(0x03cc4u, 0x1fffu),
+    A6XX_PROTECT_NORDWR(0x08630u, 0x01cfu),
+    A6XX_PROTECT_NORDWR(0x08e00u, 0x0000u),
+    A6XX_PROTECT_NORDWR(0x08e08u, 0x0008u),
+    A6XX_PROTECT_NORDWR(0x08e50u, 0x001fu),
+    A6XX_PROTECT_NORDWR(0x08e80u, 0x027fu),
+    A6XX_PROTECT_NORDWR(0x09624u, 0x01dbu),
+    A6XX_PROTECT_NORDWR(0x09e60u, 0x0011u),
+    A6XX_PROTECT_NORDWR(0x09e78u, 0x0187u),
+    A6XX_PROTECT_NORDWR(0x0a630u, 0x01cfu),
+    A6XX_PROTECT_NORDWR(0x0ae02u, 0x0000u),
+    A6XX_PROTECT_NORDWR(0x0ae50u, 0x032fu),
+    A6XX_PROTECT_NORDWR(0x0b604u, 0x0000u),
+    A6XX_PROTECT_NORDWR(0x0b608u, 0x0007u),
+    A6XX_PROTECT_NORDWR(0x0be02u, 0x0001u),
+    A6XX_PROTECT_NORDWR(0x0be20u, 0x17dfu),
+    A6XX_PROTECT_NORDWR(0x0f000u, 0x0bffu),
+    A6XX_PROTECT_RDONLY(0x0fc00u, 0x1fffu),
+    A6XX_PROTECT_NORDWR(0x18400u, 0x1fffu),
+    A6XX_PROTECT_NORDWR(0x1a800u, 0x1fffu),
+    A6XX_PROTECT_NORDWR(0x1f400u, 0x0443u),
+    A6XX_PROTECT_RDONLY(0x1f844u, 0x007bu),
+    A6XX_PROTECT_NORDWR(0x1f887u, 0x001bu),
+    A6XX_PROTECT_NORDWR(0x1f8c0u, 0x0000u), /* infinite range */
+};

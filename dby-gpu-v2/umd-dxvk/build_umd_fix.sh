@@ -17,6 +17,19 @@ s2 = open(p2, 'r', encoding='utf-8').read()
 if 'm_appendCond.wait_for(lock, std::chrono::seconds(5), [this] {' in s2:
     s2 = s2.replace('m_appendCond.wait_for(lock, std::chrono::seconds(5), [this] {', 'm_appendCond.wait_for(lock, std::chrono::seconds(300), [this] {')
 open(p2, 'w', encoding='utf-8').write(s2)
+
+p3 = '/root/mesa-build/dby-v2/dxvk-umd/src/d3d11/d3d11_context_imm.cpp'
+s3 = open(p3, 'r', encoding='utf-8').read()
+old_map = '''      if (pResource->Desc()->Usage         == D3D11_USAGE_DEFAULT
+       && pResource->Desc()->TextureLayout == D3D11_TEXTURE_LAYOUT_UNDEFINED)
+        return E_INVALIDARG;'''
+new_map = '''      if (pResource->Desc()->Usage         == D3D11_USAGE_DEFAULT
+       && pResource->Desc()->TextureLayout == D3D11_TEXTURE_LAYOUT_UNDEFINED
+       && mapMode != D3D11_COMMON_TEXTURE_MAP_MODE_BUFFER)
+        return E_INVALIDARG;'''
+if old_map in s3:
+    s3 = s3.replace(old_map, new_map, 1)
+    open(p3, 'w', encoding='utf-8').write(s3)
 print('DXVK_SRC_PATCH_OK')
 PY
 

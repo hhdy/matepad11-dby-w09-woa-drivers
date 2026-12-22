@@ -14,6 +14,7 @@
 #include "gmu_regs.h"
 #include "gmu_boot.h"
 #include "gmu_hfi.h"
+#include "dby_tsens.h"
 
 VOID (*g_HfiPollHook)(PVOID Context) = NULL;
 PVOID g_HfiPollContext = NULL;
@@ -22,6 +23,7 @@ PVOID g_HfiPollContext = NULL;
 // (QualcommPEP owns those).  0 = one "off" level as before; 1 = second level with the G4 "linux"
 // BCM votes, voted together with the GPU frequency.  Set by gpu_boot.c from GmuDdrVote.
 ULONG g_HfiDdrLevel = 0;
+ULONG g_GmuIfpcEnable = 0;
 
 #define GMU_HOST2GMU_INTR_SET   R(0x5194u)
 #define GMU_GMU2HOST_INTR_CLR   R(0x5191u)
@@ -111,22 +113,30 @@ static VOID HfiLayout(HFI_STATE *hfi)
 static BOOLEAN HfiWrite(HFI_STATE *hfi, const ULONG *data, ULONG dwords)
 {
     HFI_QUEUE_HEADER *header = &hfi->Headers[0];
+    ULONG readIdx = header->ReadIndex;
     ULONG index = header->WriteIndex;
-    ULONG space = (header->ReadIndex - index - 1u) % HFI_QUEUE_DWORDS;
+    ULONG padded = (dwords + 3u) & ~3u;
+    ULONG space;
     ULONG i;
 
-    if (space < dwords) {
+    if (readIdx >= HFI_QUEUE_DWORDS || index >= HFI_QUEUE_DWORDS || dwords == 0 || padded >= HFI_QUEUE_DWORDS) {
+        header->Dropped++;
+        return FALSE;
+    }
+    space = (readIdx - index - 1u) % HFI_QUEUE_DWORDS;
+    if (space < padded) {
         header->Dropped++;
         return FALSE;
     }
     for (i = 0; i < dwords; i++) {
         hfi->Command[index] = data[i];
-        index = (index + 1) % HFI_QUEUE_DWORDS;
+        index = (index + 1u) % HFI_QUEUE_DWORDS;
     }
-    while (index % 4u != 0) {
+    while (index % 4u != 0u) {
         hfi->Command[index] = 0xFAFAFAFAu;
-        index = (index + 1) % HFI_QUEUE_DWORDS;
+        index = (index + 1u) % HFI_QUEUE_DWORDS;
     }
+    KeMemoryBarrier();
     header->WriteIndex = index;
     KeMemoryBarrier();
     GmuWrite(hfi->Gmu, GMU_HOST2GMU_INTR_SET, 0x01);
@@ -138,28 +148,38 @@ static ULONG HfiRead(HFI_STATE *hfi, ULONG *data, ULONG dwords)
 {
     HFI_QUEUE_HEADER *header = &hfi->Headers[1];
     ULONG index = header->ReadIndex;
-    ULONG size, i;
+    ULONG writeIdx = header->WriteIndex;
+    ULONG avail, padded, size, i;
 
-    if (index == header->WriteIndex) {
-        header->RxRequest = 1;
+    if (index >= HFI_QUEUE_DWORDS || writeIdx >= HFI_QUEUE_DWORDS) {
+        header->ReadIndex = 0;
         return 0;
     }
+    if (index == writeIdx) {
+        header->RxRequest = 1;
+        KeMemoryBarrier();
+        return 0;
+    }
+    avail = (writeIdx - index) % HFI_QUEUE_DWORDS;
     size = HFI_HEADER_SIZE(hfi->Response[index]);
-    if (size == 0 || size > dwords) {
-        // Not something we can hold: drop the queue rather than read past our buffer.
-        header->ReadIndex = header->WriteIndex;
+    padded = (size + 3u) & ~3u;
+    if (size == 0 || size > dwords || padded > avail) {
+        // Not something we can hold or truncated ring entry: drop to writeIdx.
+        header->ReadIndex = writeIdx;
+        KeMemoryBarrier();
         return 0;
     }
     for (i = 0; i < size; i++) {
         data[i] = hfi->Response[index];
-        index = (index + 1) % HFI_QUEUE_DWORDS;
+        index = (index + 1u) % HFI_QUEUE_DWORDS;
     }
     index = (index + 3u) & ~3u;
     header->ReadIndex = index % HFI_QUEUE_DWORDS;
+    KeMemoryBarrier();
     return size;
 }
 
-// Send one message and wait up to half a second for its acknowledgement.
+// Send one message and wait up to 200 ms for its acknowledgement.
 static BOOLEAN HfiSend(HFI_STATE *hfi, ULONG id, ULONG *message, ULONG dwords,
                        ULONG *payload, ULONG payloadDwords)
 {
@@ -168,6 +188,14 @@ static BOOLEAN HfiSend(HFI_STATE *hfi, ULONG id, ULONG *message, ULONG dwords,
     ULONG seqnum = (++hfi->Seqnum) % 0xFFFu;
     ULONG wait, size, i, chunk;
     ULONG info = 0;
+
+    if (seqnum == 0u) {
+        seqnum = (++hfi->Seqnum) % 0xFFFu;
+        if (seqnum == 0u) {
+            seqnum = 1u;
+            hfi->Seqnum = 1u;
+        }
+    }
 
     // Drain any stale/unsolicited responses before sending a new command so a single
     // late ACK can never permanently desync the response ring off-by-one.
@@ -181,39 +209,43 @@ static BOOLEAN HfiSend(HFI_STATE *hfi, ULONG id, ULONG *message, ULONG dwords,
         return FALSE;
     }
 
-    // v0.20 waited the whole half second in one go and the tablet reset during the very
-    // log line that said nothing had come back, so everything after it was lost.  Wait in
-    // ten 50 ms chunks instead and record the queue after each one: every chunk reaches
-    // the file before the next starts, so whatever the GMU did with our message survives
-    // the reset.  The command read index is the one that matters -- if it moves, the GMU
-    // took the message off the ring.
-    // v0.21: the reset came 50-100 ms after the poke, so v0.22 samples every 5 ms and
-    // logs only the command read index (into the small append-only gmu log).
     gmu->Log(gmu->LogContext, "hfi cmd wr", hfi->Headers[0].WriteIndex);
     if (g_HfiPollHook != NULL) {
-        g_HfiPollHook(g_HfiPollContext);    // v0.28: SMMU fault state right after the doorbell
+        g_HfiPollHook(g_HfiPollContext);
     }
-    for (chunk = 0; chunk < 40; chunk++) {
-        for (wait = 0; wait < 50; wait++) {
-            info = GmuRead(gmu, GMU_GMU2HOST_INTR_INFO);
-            if ((info & GMU_INTR_INFO_MSGQ) != 0) {
-                break;
-            }
-            if (hfi->Headers[1].WriteIndex != hfi->Headers[1].ReadIndex) {
-                gmu->Log(gmu->LogContext, "hfi answer seen without interrupt", wait);
-                break;
-            }
-            KeStallExecutionProcessor(100);
-        }
-        if (wait < 50) {
+    // Fast-poll at 20 us for the first 2 ms (typical GMU ACK is 20-80 us), then 100 us.
+    for (wait = 0; wait < 100; wait++) {
+        info = GmuRead(gmu, GMU_GMU2HOST_INTR_INFO);
+        if ((info & GMU_INTR_INFO_MSGQ) != 0 ||
+            hfi->Headers[1].WriteIndex != hfi->Headers[1].ReadIndex) {
             break;
         }
-        gmu->Log(gmu->LogContext, "hfi cmd rd", hfi->Headers[0].ReadIndex);
-        if (g_HfiPollHook != NULL) {
-            g_HfiPollHook(g_HfiPollContext);
-        }
-        if ((chunk & 7u) == 7u) {
-            gmu->Log(gmu->LogContext, "hfi intr", info);
+        KeStallExecutionProcessor(20);
+    }
+    chunk = 0;
+    if (wait == 100) {
+        for (chunk = 0; chunk < 40; chunk++) {
+            for (wait = 0; wait < 50; wait++) {
+                info = GmuRead(gmu, GMU_GMU2HOST_INTR_INFO);
+                if ((info & GMU_INTR_INFO_MSGQ) != 0) {
+                    break;
+                }
+                if (hfi->Headers[1].WriteIndex != hfi->Headers[1].ReadIndex) {
+                    gmu->Log(gmu->LogContext, "hfi answer seen without interrupt", wait);
+                    break;
+                }
+                KeStallExecutionProcessor(100);
+            }
+            if (wait < 50) {
+                break;
+            }
+            gmu->Log(gmu->LogContext, "hfi cmd rd", hfi->Headers[0].ReadIndex);
+            if (g_HfiPollHook != NULL) {
+                g_HfiPollHook(g_HfiPollContext);
+            }
+            if ((chunk & 7u) == 7u) {
+                gmu->Log(gmu->LogContext, "hfi intr", info);
+            }
         }
     }
     if (chunk == 40) {
@@ -247,7 +279,8 @@ static BOOLEAN HfiSend(HFI_STATE *hfi, ULONG id, ULONG *message, ULONG dwords,
             gmu->Log(gmu->LogContext, "hfi gmu reported error", response[1]);
             continue;
         }
-        if (size < 3 || HFI_HEADER_SEQNUM(response[1]) != seqnum) {
+        if (size < 3 || ((response[0] >> 16) & 0xFu) != 1u ||
+            HFI_HEADER_SEQNUM(response[1]) != seqnum) {
             gmu->Log(gmu->LogContext, "hfi unexpected message", response[0]);
             continue;
         }
@@ -424,15 +457,25 @@ static BOOLEAN HfiSendBwTable(HFI_STATE *hfi)
     msg.CnocCmdsData[0][0] = 0x40000000;
     msg.CnocCmdsData[1][0] = 0x60000001;
     if (g_HfiDdrLevel != 0u) {
-        // Level 1: BCM votes for MC0 / SH0 / ACV with BOTH vote_x (AB, [27:14]) and vote_y (IB, [13:0])
-        // populated (matching Adreno740-KMD / mainline a6xx_gmu.c).
-        // GmuDdrVote=1: Kona GPU OPP peak (10690 / 7216); GmuDdrVote=2: max BCM vote (0x3FFF / 0x3FFF).
-        ULONG mcVote = (g_HfiDdrLevel >= 2u) ? 0x3FFFu : 10690u;
-        ULONG shVote = (g_HfiDdrLevel >= 2u) ? 0x3FFFu : 7216u;
-        msg.BwLevelNum = 2;
-        msg.DdrCmdsData[1][0] = (1u << 30) | (1u << 29) | (mcVote << 14) | mcVote;
-        msg.DdrCmdsData[1][1] = (1u << 30) | (1u << 29) | (shVote << 14) | shVote;
-        msg.DdrCmdsData[1][2] = (1u << 30) | (1u << 29) | (8u << 14) | 8u;
+        // 0x0551: 5-level SM8250 BCM curve (MC0=0x50000 / SH0=0x50004 / ACV=0x5007C, verified elish cmd-db):
+        //   0: off (0x40000000)
+        //   1: low active  (25% BW, ACV off)
+        //   2: mid active  (50% BW, ACV off)
+        //   3: high active (75% BW, ACV off)
+        //   4: peak        (Kona OPP peak 10690 / 7216, or 0x3FFF max if GmuDdrVote>=2) + ACV=8
+        ULONG mcPeak = (g_HfiDdrLevel >= 2u) ? 0x3FFFu : 10690u;
+        ULONG shPeak = (g_HfiDdrLevel >= 2u) ? 0x3FFFu : 7216u;
+        ULONG lvl;
+        msg.BwLevelNum = 5;
+        for (lvl = 1u; lvl <= 4u; lvl++) {
+            ULONG mc = (mcPeak * lvl) / 4u;
+            ULONG sh = (shPeak * lvl) / 4u;
+            msg.DdrCmdsData[lvl][0] = (1u << 30) | (1u << 29) | (mc << 14) | mc;
+            msg.DdrCmdsData[lvl][1] = (1u << 30) | (1u << 29) | (sh << 14) | sh;
+            msg.DdrCmdsData[lvl][2] = (lvl == 4u)
+                ? ((1u << 30) | (1u << 29) | (8u << 14) | 8u)
+                : 0x40000000u;
+        }
     }
     hfi->Gmu->Log(hfi->Gmu->LogContext, "hfi bw levels (Q1b GmuDdrVote)", msg.BwLevelNum);
     return HfiSend(hfi, HFI_H2F_MSG_BW_TABLE, (ULONG *)&msg,
@@ -445,8 +488,8 @@ static BOOLEAN HfiSendBwTable(HFI_STATE *hfi)
 static HFI_STATE g_hfi;
 static GMU_CONTEXT g_hfiGmuCopy;
 static BOOLEAN g_hfiReady = FALSE;
-static ULONG g_hfiCurrentPerf = 0;
-static ULONG g_hfiCurrentBw = 0;
+static volatile LONG g_hfiCurrentPerf = 0;
+static volatile LONG g_hfiCurrentBw = 0;
 static KMUTEX g_hfiDcvsLock;
 static BOOLEAN g_hfiLockInit = FALSE;
 static KEVENT g_dcvsStopEvent;
@@ -533,22 +576,20 @@ BOOLEAN GmuHfiStepMessage(GMU_CONTEXT *gmu, ULONG step)
                  GmuRead(gmu, GMU_HFI_VERSION_INFO));
         return TRUE;
     case 7:
-        // Linux a6xx_hfi_set_freq (HFI_H2F_MSG_GX_BW_PERF_VOTE = 30): ack_type 1, the
-        // perf table index, bw 0.  Index 1 = 305 MHz, the lowest real level.
-        // f525 (2026-12-08): index 5 = 525 MHz SVS_L2, the highest level every speed bin
-        // supports (g_gpuOpps).  The desktop ran at 305 MHz since v0.33.
+        // Linux a6xx_hfi_set_freq (HFI_H2F_MSG_GX_BW_PERF_VOTE = 30): ack_type 1.
+        // Index 6 = 587 MHz NOM (highest OPP for SM8250 A650).
         vote[1] = 1;
         vote[2] = ELISH_GPU_PERF_INDEX;
         gmu->Log(gmu->LogContext, "hfi gpu perf index", ELISH_GPU_PERF_INDEX);
         gmu->Log(gmu->LogContext, "  khz", g_gpuOpps[ELISH_GPU_PERF_INDEX].FreqKhz);
-        vote[3] = (g_HfiDdrLevel != 0u) ? 1u : 0u;     // Q1b: bw table index
+        vote[3] = (g_HfiDdrLevel != 0u) ? 4u : 0u;     // 0x0551: 5-level bw table (0=off..4=peak)
         gmu->Log(gmu->LogContext, "hfi bw index", vote[3]);
         if (HfiSend(&g_hfi, 30, vote, 4, NULL, 0)) {
             g_hfiGmuCopy.Log = GmuHfiNullLog;
             g_hfiGmuCopy.LogContext = NULL;
             g_hfiReady = TRUE;
-            g_hfiCurrentPerf = ELISH_GPU_PERF_INDEX;
-            g_hfiCurrentBw = vote[3];
+            InterlockedExchange(&g_hfiCurrentPerf, (LONG)ELISH_GPU_PERF_INDEX);
+            InterlockedExchange(&g_hfiCurrentBw, (LONG)vote[3]);
             return TRUE;
         }
         return FALSE;
@@ -563,11 +604,57 @@ static volatile LONG g_dcvsSuspended = 0;
 static volatile LONG g_dcvsHfiFails = 0;
 static volatile LONG g_dcvsPowerDirty = 0;
 static volatile LONG64 g_dcvsLastSubmitTime = 0;
+static volatile UCHAR *g_dcvsGpuMmio = NULL;
+static volatile UCHAR *g_dcvsGpuccMmio = NULL;
 
-// Phase 4: Runtime Kona GMU DCVS scaling (safe OPP indices 1..5 = 305..525 MHz)
+VOID GmuDcvsSetGpuMmio(volatile UCHAR *GpuMmio, volatile UCHAR *GpuccMmio) {
+    g_dcvsGpuMmio = GpuMmio;
+    g_dcvsGpuccMmio = GpuccMmio;
+}
+
+static ULONGLONG GmuDcvsReadBusyCycles(VOID) {
+    volatile UCHAR *gpu = g_dcvsGpuMmio;
+    volatile UCHAR *gpucc = g_dcvsGpuccMmio;
+    ULONG hi, lo, hi2, n;
+    if (gpu == NULL || gpucc == NULL) return 0ULL;
+    if ((READ_REGISTER_ULONG((volatile ULONG *)(gpucc + 0x100Cu)) & 0x80000000u) == 0u) return 0ULL;
+    /* RBBM_PERFCTR_RBBM(0) at dword 0x041C/0x041D = PERF_RBBM_STATUS_MASKED (GPU busy cycles) */
+    hi = READ_REGISTER_ULONG((volatile ULONG *)(gpu + 0x041Du * 4u));
+    for (n = 0; n < 4u; n++) {
+        lo = READ_REGISTER_ULONG((volatile ULONG *)(gpu + 0x041Cu * 4u));
+        hi2 = READ_REGISTER_ULONG((volatile ULONG *)(gpu + 0x041Du * 4u));
+        if (hi2 == hi) break;
+        hi = hi2;
+    }
+    return ((ULONGLONG)hi << 32) | (ULONGLONG)lo;
+}
+
+static ULONG GmuDcvsFreqKhzToOpp(ULONGLONG desiredKhz, ULONG maxPerf) {
+    ULONG idx;
+    if (maxPerf < ELISH_GPU_PERF_IDLE_INDEX) maxPerf = ELISH_GPU_PERF_IDLE_INDEX;
+    if (maxPerf > ELISH_GPU_PERF_MAX_INDEX) maxPerf = ELISH_GPU_PERF_MAX_INDEX;
+    for (idx = ELISH_GPU_PERF_IDLE_INDEX; idx <= maxPerf; idx++) {
+        if ((ULONGLONG)g_gpuOpps[idx].FreqKhz >= desiredKhz) {
+            return idx;
+        }
+    }
+    return maxPerf;
+}
+
+static ULONG GmuDcvsOppToBw(ULONG perfIdx, ULONG bwMid, ULONG bwPeak) {
+    if (bwPeak == 0u) return 0u;
+    if (perfIdx >= ELISH_GPU_PERF_MAX_INDEX) return bwPeak;
+    if (perfIdx >= 5u) return (bwPeak >= 3u) ? 3u : bwPeak;
+    if (perfIdx >= 3u) return bwMid;
+    if (perfIdx >= 2u) return 1u;
+    return 0u;
+}
+
+// Phase 4: Runtime Kona GMU DCVS scaling (SM8250 OPP indices 1..6 = 305..587 MHz, BW 0..4)
 BOOLEAN GmuHfiSetPerfLevel(ULONG PerfIndex, ULONG BwIndex)
 {
     ULONG vote[4];
+    ULONG maxBw = (g_HfiDdrLevel != 0u) ? 4u : 0u;
 
     if (!g_hfiReady || g_hfi.Gmu == NULL) {
         return FALSE;
@@ -575,12 +662,13 @@ BOOLEAN GmuHfiSetPerfLevel(ULONG PerfIndex, ULONG BwIndex)
     if (PerfIndex < 1u || PerfIndex >= RTL_NUMBER_OF(g_gpuOpps)) {
         return FALSE;
     }
-    if (BwIndex > ((g_HfiDdrLevel != 0u) ? 1u : 0u)) {
-        BwIndex = (g_HfiDdrLevel != 0u) ? 1u : 0u;
+    if (BwIndex > maxBw) {
+        BwIndex = maxBw;
     }
     if (!g_hfiLockInit) return FALSE;
     KeWaitForSingleObject(&g_hfiDcvsLock, Executive, KernelMode, FALSE, NULL);
-    if (PerfIndex == g_hfiCurrentPerf && BwIndex == g_hfiCurrentBw) {
+    if ((LONG)PerfIndex == InterlockedCompareExchange(&g_hfiCurrentPerf, 0, 0) &&
+        (LONG)BwIndex == InterlockedCompareExchange(&g_hfiCurrentBw, 0, 0)) {
         KeReleaseMutex(&g_hfiDcvsLock, FALSE);
         return TRUE;
     }
@@ -590,18 +678,25 @@ BOOLEAN GmuHfiSetPerfLevel(ULONG PerfIndex, ULONG BwIndex)
         KeReleaseMutex(&g_hfiDcvsLock, FALSE);
         return FALSE;
     }
-    g_hfiCurrentPerf = PerfIndex;
-    g_hfiCurrentBw = BwIndex;
+    InterlockedExchange(&g_hfiCurrentPerf, (LONG)PerfIndex);
+    InterlockedExchange(&g_hfiCurrentBw, (LONG)BwIndex);
     KeReleaseMutex(&g_hfiDcvsLock, FALSE);
     return TRUE;
 }
 
-ULONG GmuHfiGetCurrentPerfIndex(VOID) { return g_hfiCurrentPerf; }
-ULONG GmuHfiGetCurrentFreqKhz(VOID) { ULONG i = g_hfiCurrentPerf; return i < RTL_NUMBER_OF(g_gpuOpps) ? g_gpuOpps[i].FreqKhz : 0; }
+ULONG GmuHfiGetCurrentPerfIndex(VOID) { return (ULONG)InterlockedCompareExchange(&g_hfiCurrentPerf, 0, 0); }
+ULONG GmuHfiGetCurrentFreqKhz(VOID) {
+    ULONG i = GmuHfiGetCurrentPerfIndex();
+    return i < RTL_NUMBER_OF(g_gpuOpps) ? g_gpuOpps[i].FreqKhz : 0;
+}
 VOID GmuDcvsNotifySubmit(VOID) {
+    ULONG maxBw = (g_HfiDdrLevel != 0u) ? 4u : 0u;
     InterlockedExchange64(&g_dcvsLastSubmitTime, (LONG64)KeQueryInterruptTime());
     InterlockedIncrement(&g_dcvsSubmitSeq);
-    if (g_dcvsInit) KeSetEvent(&g_dcvsWakeEvent, 0, FALSE);
+    if (g_dcvsInit && (GmuHfiGetCurrentPerfIndex() < ELISH_GPU_PERF_MAX_INDEX ||
+        (maxBw != 0u && (ULONG)InterlockedCompareExchange(&g_hfiCurrentBw, 0, 0) < maxBw))) {
+        KeSetEvent(&g_dcvsWakeEvent, 0, FALSE);
+    }
 }
 VOID GmuDcvsNotifyFState(ULONG FState) {
     if (FState > 2u) FState = 2u;
@@ -610,54 +705,232 @@ VOID GmuDcvsNotifyFState(ULONG FState) {
     InterlockedExchange(&g_dcvsPowerDirty, 1);
     if (g_dcvsInit) KeSetEvent(&g_dcvsWakeEvent, 0, FALSE);
 }
+VOID GmuDcvsSetFStateSync(ULONG FState) {
+    ULONG maxBw = (g_HfiDdrLevel != 0u) ? 4u : 0u;
+    ULONG bwMid = (g_HfiDdrLevel != 0u) ? 2u : 0u;
+    ULONG maxPerf = DbyTsensGetMaxPerf(ELISH_GPU_PERF_MAX_INDEX);
+    if (FState > 2u) FState = 2u;
+    if (InterlockedExchange(&g_dcvsFState, (LONG)FState) != (LONG)FState)
+        InterlockedIncrement(&g_dcvsFStateTransitions);
+    if (!g_hfiReady) return;
+    if (FState == 0u) {
+        ULONG tgtPerf = (ELISH_GPU_PERF_MAX_INDEX < maxPerf) ? ELISH_GPU_PERF_MAX_INDEX : maxPerf;
+        ULONG tgtBw = (tgtPerf >= ELISH_GPU_PERF_MAX_INDEX) ? maxBw : bwMid;
+        (VOID)GmuHfiSetPerfLevel(tgtPerf, tgtBw);
+    } else if (FState == 1u) {
+        ULONG tgtPerf = (ELISH_GPU_PERF_MID_INDEX < maxPerf) ? ELISH_GPU_PERF_MID_INDEX : maxPerf;
+        (VOID)GmuHfiSetPerfLevel(tgtPerf, bwMid);
+    } else {
+        (VOID)GmuHfiSetPerfLevel(ELISH_GPU_PERF_IDLE_INDEX, 0u);
+    }
+}
+LONG GmuDcvsGetTempMc(VOID) { return DbyTsensGetPeakMc(); }
+ULONG GmuDcvsGetCoolState(VOID) { return DbyTsensGetCoolState(); }
 VOID GmuDcvsSetSuspended(BOOLEAN Suspended) {
     InterlockedExchange(&g_dcvsSuspended, Suspended ? 1 : 0);
     InterlockedExchange(&g_dcvsPowerDirty, 1);
     if (g_dcvsInit) KeSetEvent(&g_dcvsWakeEvent, 0, FALSE);
 }
 VOID GmuDcvsGetStats(ULONG *p, ULONG *f, ULONG *b, ULONG *id, ULONG *sq) {
-    if (p) *p = g_hfiCurrentPerf; if (f) *f = GmuHfiGetCurrentFreqKhz();
+    if (p) *p = GmuHfiGetCurrentPerfIndex(); if (f) *f = GmuHfiGetCurrentFreqKhz();
     if (b) *b = (ULONG)g_dcvsBoostCount; if (id) *id = (ULONG)g_dcvsIdleCount; if (sq) *sq = (ULONG)g_dcvsSubmitSeq;
 }
 VOID GmuDcvsGetPowerStats(ULONG *fs, ULONG *tr, ULONG *susp, ULONG *fails) {
     if (fs) *fs = (ULONG)g_dcvsFState; if (tr) *tr = (ULONG)g_dcvsFStateTransitions;
     if (susp) *susp = (ULONG)g_dcvsSuspended; if (fails) *fails = (ULONG)g_dcvsHfiFails;
 }
+/* 0x054A (G-H2): Mainline simple_ondemand DCVS matching Xiaomi 6S Pro (20 ms poll,
+ * upthreshold=28%, downdifferential=10%, 12x20ms=240ms hysteresis, 1-OPP smooth step-down)
+ * over SM8250's 7 OPP levels (305..587 MHz) + TSENS thermal ceiling enforcement. */
+#define A650_DEVFREQ_POLL_MS          20ULL
+#define A650_DFSO_UPTHRESHOLD         28ULL
+#define A650_DFSO_DOWNDIFFERENTIAL    10ULL
+
+/* 0x054D: Track autonomous GMU F-states (F0=active, F1=light idle, F2=deep idle/BW=0)
+ * when WDDM PoFx runtime PM is off, mirroring 6S Pro autonomous GX idle state tracking. */
+static VOID GmuDcvsUpdateAutoFState(ULONG perfIdx, ULONG bwIdx, BOOLEAN suspended) {
+    LONG targetFs;
+    if (suspended || (perfIdx <= ELISH_GPU_PERF_IDLE_INDEX && bwIdx == 0u)) {
+        targetFs = 2;
+    } else if (perfIdx <= ELISH_GPU_PERF_IDLE_INDEX) {
+        targetFs = 1;
+    } else {
+        targetFs = 0;
+    }
+    if (InterlockedExchange(&g_dcvsFState, targetFs) != targetFs) {
+        InterlockedIncrement(&g_dcvsFStateTransitions);
+    }
+}
+
 static VOID GmuDcvsThreadProc(PVOID Ctx) {
     PVOID objs[2] = { &g_dcvsStopEvent, &g_dcvsWakeEvent };
     LONG lastSeq = g_dcvsSubmitSeq;
-    ULONG bw = (g_HfiDdrLevel != 0u) ? 1u : 0u;
+    ULONG bwPeak = (g_HfiDdrLevel != 0u) ? 4u : 0u;
+    ULONG bwMid  = (g_HfiDdrLevel != 0u) ? 2u : 0u;
+    ULONG backoffTicks = 0u;
+    ULONG lowTicks = 0u;
+    ULONGLONG lastBusy = 0ULL;
+    LARGE_INTEGER freq, lastQpc;
+    LARGE_INTEGER pollTimeout;
+    pollTimeout.QuadPart = -200000LL; // 20 ms simple_ondemand polling interval
+    (VOID)KeQueryPerformanceCounter(&freq);
+    if (freq.QuadPart <= 0) freq.QuadPart = 19200000LL;
+    lastQpc.QuadPart = 0;
     UNREFERENCED_PARAMETER(Ctx);
     for (;;) {
-        // Keep full 587 MHz + DDR bw locked while display is active; drop only on suspend / F2.
-        NTSTATUS st = KeWaitForMultipleObjects(2, objs, WaitAny, Executive, KernelMode, FALSE, NULL, NULL);
+        ULONG curPerf = GmuHfiGetCurrentPerfIndex();
+        ULONG curBw = (ULONG)InterlockedCompareExchange(&g_hfiCurrentBw, 0, 0);
+        BOOLEAN atIdle = (g_dcvsSuspended != 0) ||
+                         (curPerf <= ELISH_GPU_PERF_IDLE_INDEX && curBw == 0u);
+        NTSTATUS st = KeWaitForMultipleObjects(2, objs, WaitAny, Executive, KernelMode, FALSE,
+                                               atIdle ? NULL : &pollTimeout, NULL);
         if (st == STATUS_WAIT_0) break;
+        if (backoffTicks > 0u) {
+            backoffTicks--;
+            if (st == STATUS_TIMEOUT) continue;
+        }
         LONG dirty = InterlockedExchange(&g_dcvsPowerDirty, 0);
+        LONG peakMc = 25000;
+        ULONG coolState = 0u, maxPerf;
+        DbyTsensPoll(&peakMc, &coolState);
+        maxPerf = DbyTsensGetMaxPerf(ELISH_GPU_PERF_MAX_INDEX);
+        curPerf = GmuHfiGetCurrentPerfIndex();
+        curBw = (ULONG)InterlockedCompareExchange(&g_hfiCurrentBw, 0, 0);
         if (g_dcvsSuspended != 0) {
-            if (g_hfiCurrentPerf > ELISH_GPU_PERF_IDLE_INDEX && GmuHfiSetPerfLevel(ELISH_GPU_PERF_IDLE_INDEX, 0))
+            lastQpc.QuadPart = 0;
+            lowTicks = 0u;
+            if ((curPerf > ELISH_GPU_PERF_IDLE_INDEX || curBw != 0u) &&
+                GmuHfiSetPerfLevel(ELISH_GPU_PERF_IDLE_INDEX, 0)) {
                 InterlockedIncrement(&g_dcvsIdleCount);
+            }
+            GmuDcvsUpdateAutoFState(ELISH_GPU_PERF_IDLE_INDEX, 0u, TRUE);
             continue;
+        }
+        /* Enforce SM8250 TSENS thermal ceiling immediately. */
+        if (curPerf > maxPerf) {
+            ULONG tbw = GmuDcvsOppToBw(maxPerf, bwMid, bwPeak);
+            if (GmuHfiSetPerfLevel(maxPerf, tbw)) {
+                curPerf = maxPerf;
+                curBw = tbw;
+                InterlockedIncrement(&g_dcvsIdleCount);
+            }
         }
         LONG seq = g_dcvsSubmitSeq;
         if (seq != lastSeq) {
+            ULONG burst = (ULONG)(seq - lastSeq);
             lastSeq = seq;
-            if ((g_hfiCurrentPerf < ELISH_GPU_PERF_MAX_INDEX || g_hfiCurrentBw < bw) &&
-                GmuHfiSetPerfLevel(ELISH_GPU_PERF_MAX_INDEX, bw))
-                InterlockedIncrement(&g_dcvsBoostCount);
-        } else if (dirty != 0) {
-            LONG fs = g_dcvsFState;
-            if (fs > 0) {
-                ULONGLONG now = KeQueryInterruptTime();
-                ULONGLONG last = (ULONGLONG)InterlockedCompareExchange64(&g_dcvsLastSubmitTime, 0, 0);
-                if (last != 0 && now >= last && (now - last) < 30000000ULL) {
-                    continue;
+            lowTicks = 0u;
+            if (curPerf <= ELISH_GPU_PERF_IDLE_INDEX) {
+                ULONG tgtPerf = (burst >= 3u) ? ELISH_GPU_PERF_MAX_INDEX : ELISH_GPU_PERF_MID_INDEX;
+                if (tgtPerf > maxPerf) tgtPerf = maxPerf;
+                ULONG tgtBw = GmuDcvsOppToBw(tgtPerf, bwMid, bwPeak);
+                if (GmuHfiSetPerfLevel(tgtPerf, tgtBw)) {
+                    curPerf = tgtPerf;
+                    curBw = tgtBw;
+                    InterlockedIncrement(&g_dcvsBoostCount);
+                    GmuDcvsUpdateAutoFState(curPerf, curBw, FALSE);
+                } else {
+                    backoffTicks = 4u;
                 }
+                lastQpc = KeQueryPerformanceCounter(NULL);
+                lastBusy = GmuDcvsReadBusyCycles();
+                continue;
             }
-            ULONG target = (fs >= 2) ? ELISH_GPU_PERF_IDLE_INDEX : ELISH_GPU_PERF_MAX_INDEX;
-            ULONG tbw = (fs >= 2) ? 0u : bw;
-            if ((target != g_hfiCurrentPerf || tbw != g_hfiCurrentBw) && GmuHfiSetPerfLevel(target, tbw)) {
+        }
+        ULONGLONG nowInt = KeQueryInterruptTime();
+        ULONGLONG lastSub = (ULONGLONG)InterlockedCompareExchange64(&g_dcvsLastSubmitTime, 0, 0);
+        ULONGLONG idle100ns = (lastSub != 0 && nowInt >= lastSub) ? (nowInt - lastSub) : 0ULL;
+        if (dirty != 0) {
+            LONG fs = g_dcvsFState;
+            ULONG target = curPerf;
+            ULONG tbw = curBw;
+            if (fs == 0) {
+                target = maxPerf;
+                tbw = GmuDcvsOppToBw(target, bwMid, bwPeak);
+            } else if (fs == 1) {
+                target = (ELISH_GPU_PERF_MID_INDEX <= maxPerf) ? ELISH_GPU_PERF_MID_INDEX : maxPerf;
+                tbw = GmuDcvsOppToBw(target, bwMid, bwPeak);
+            } else if (idle100ns >= 2400000ULL) {
+                target = ELISH_GPU_PERF_IDLE_INDEX;
+                tbw = 0u;
+            }
+            if ((target != curPerf || tbw != curBw) && GmuHfiSetPerfLevel(target, tbw)) {
                 if (target == ELISH_GPU_PERF_MAX_INDEX) InterlockedIncrement(&g_dcvsBoostCount);
                 else if (target == ELISH_GPU_PERF_IDLE_INDEX) InterlockedIncrement(&g_dcvsIdleCount);
+            }
+            continue;
+        }
+        if (st == STATUS_TIMEOUT) {
+            LARGE_INTEGER nowQpc = KeQueryPerformanceCounter(NULL);
+            ULONGLONG curBusy = GmuDcvsReadBusyCycles();
+            if (g_dcvsGpuMmio != NULL && lastQpc.QuadPart > 0 && nowQpc.QuadPart > lastQpc.QuadPart && curBusy >= lastBusy) {
+                ULONGLONG elapsedUs = ((ULONGLONG)(nowQpc.QuadPart - lastQpc.QuadPart) * 1000000ULL) / (ULONGLONG)freq.QuadPart;
+                if (elapsedUs >= A650_DEVFREQ_POLL_MS * 1000ULL) {
+                    ULONGLONG dBusy = curBusy - lastBusy;
+                    ULONGLONG curKhz = (curPerf < RTL_NUMBER_OF(g_gpuOpps) && g_gpuOpps[curPerf].FreqKhz > 0u)
+                                       ? (ULONGLONG)g_gpuOpps[curPerf].FreqKhz : 305000ULL;
+                    ULONGLONG busyUs = (dBusy * 1000ULL) / curKhz;
+                    ULONGLONG desiredKhz;
+                    ULONG targetIdx;
+                    lastQpc = nowQpc;
+                    lastBusy = curBusy;
+                    if (busyUs > elapsedUs) busyUs = elapsedUs;
+
+                    if (busyUs * 100ULL > elapsedUs * A650_DFSO_UPTHRESHOLD) {
+                        desiredKhz = (ULONGLONG)g_gpuOpps[maxPerf].FreqKhz;
+                    } else if (busyUs * 100ULL > elapsedUs * (A650_DFSO_UPTHRESHOLD - A650_DFSO_DOWNDIFFERENTIAL)) {
+                        desiredKhz = curKhz;
+                    } else {
+                        ULONGLONG b = (busyUs * curKhz) / elapsedUs;
+                        desiredKhz = (b * 100ULL) / (A650_DFSO_UPTHRESHOLD - (A650_DFSO_DOWNDIFFERENTIAL / 2ULL));
+                    }
+                    targetIdx = GmuDcvsFreqKhzToOpp(desiredKhz, maxPerf);
+                    if (targetIdx < curPerf) {
+                        /* 12 x 20ms = 240ms sustained low-busy hysteresis + smooth 1-OPP step-down */
+                        if (++lowTicks < 12u) {
+                            targetIdx = curPerf;
+                        } else {
+                            lowTicks = 0u;
+                            if (curPerf > ELISH_GPU_PERF_IDLE_INDEX && targetIdx < curPerf - 1u) {
+                                targetIdx = curPerf - 1u;
+                            }
+                        }
+                    } else {
+                        lowTicks = 0u;
+                    }
+                    if (targetIdx != curPerf) {
+                        ULONG tbw = GmuDcvsOppToBw(targetIdx, bwMid, bwPeak);
+                        if (GmuHfiSetPerfLevel(targetIdx, tbw)) {
+                            if (targetIdx > curPerf) InterlockedIncrement(&g_dcvsBoostCount);
+                            else if (targetIdx == ELISH_GPU_PERF_IDLE_INDEX) InterlockedIncrement(&g_dcvsIdleCount);
+                            curPerf = targetIdx;
+                            curBw = tbw;
+                            GmuDcvsUpdateAutoFState(curPerf, curBw, FALSE);
+                        } else {
+                            backoffTicks = 4u;
+                        }
+                    } else if (curPerf <= ELISH_GPU_PERF_IDLE_INDEX && curBw != 0u && idle100ns >= 2400000ULL) {
+                        /* 0x054D: After 240 ms at idle OPP, drop DDR BW vote to 0 and enter F2 deep idle. */
+                        if (GmuHfiSetPerfLevel(ELISH_GPU_PERF_IDLE_INDEX, 0u)) {
+                            curBw = 0u;
+                            InterlockedIncrement(&g_dcvsIdleCount);
+                            GmuDcvsUpdateAutoFState(curPerf, 0u, FALSE);
+                        } else {
+                            backoffTicks = 4u;
+                        }
+                    } else {
+                        GmuDcvsUpdateAutoFState(curPerf, curBw, FALSE);
+                    }
+                }
+            } else {
+                lastQpc = nowQpc;
+                lastBusy = curBusy;
+                if (idle100ns >= 15000000ULL && (curPerf > ELISH_GPU_PERF_IDLE_INDEX || curBw != 0u)) {
+                    if (GmuHfiSetPerfLevel(ELISH_GPU_PERF_IDLE_INDEX, 0u)) {
+                        InterlockedIncrement(&g_dcvsIdleCount);
+                        GmuDcvsUpdateAutoFState(ELISH_GPU_PERF_IDLE_INDEX, 0u, FALSE);
+                    }
+                }
             }
         }
     }
@@ -666,6 +939,7 @@ static VOID GmuDcvsThreadProc(PVOID Ctx) {
 VOID GmuDcvsStart(VOID) {
     HANDLE h = NULL; OBJECT_ATTRIBUTES oa;
     if (!g_hfiReady || g_dcvsThread != NULL) return;
+    DbyTsensInit();
     KeInitializeEvent(&g_dcvsStopEvent, NotificationEvent, FALSE);
     KeInitializeEvent(&g_dcvsWakeEvent, SynchronizationEvent, FALSE);
     g_dcvsInit = TRUE;
@@ -679,6 +953,7 @@ VOID GmuDcvsStop(VOID) {
     if (!g_dcvsInit) return;
     g_dcvsInit = FALSE; KeSetEvent(&g_dcvsStopEvent, IO_NO_INCREMENT, FALSE);
     if (g_dcvsThread != NULL) { KeWaitForSingleObject(g_dcvsThread, Executive, KernelMode, FALSE, NULL); ObDereferenceObject(g_dcvsThread); g_dcvsThread = NULL; }
+    DbyTsensCleanup();
 }
 
 // v0.33: Linux a6xx_gmu_set_oob(GMU_OOB_GPU_SET), new style: request bit 30, ack bit 31.

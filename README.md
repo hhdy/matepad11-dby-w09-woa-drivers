@@ -1,4 +1,4 @@
-﻿# 华为 MatePad 11 2021（DBY-W09 / SM8250）Windows on ARM 驱动合集
+# 华为 MatePad 11 2021（DBY-W09 / SM8250）Windows on ARM 驱动合集
 
 本仓库收录华为 MatePad 11 2021（`DBY-W09`，高通骁龙 865 / SM8250 Kona，Adreno 650，12 GB RAM，`NT36523` 2560×1600 @ 120 Hz）运行 **Windows 11 ARM64** 所需的全部当前版本驱动源码、ACPI 定义与可安装驱动包。
 
@@ -25,11 +25,23 @@
 | `dby-pcie/` | PCIe 驱动包与安装脚本 |
 | `packages/` | 预编译小体积驱动包（`.sys` / `.inf` / `.cat`）及 GPU 安装/回滚脚本、`icd` JSON |
 
+## 当前状态（2026-12-22）
+
+- 仓库内 `dby-gpu-v2/` 源码与 `packages/dby-gpu-v2/` 已对齐到 **0x055I**（`build = 562`，2026-12-22 实机在线版本）：
+  - `dbygpu.sys` 329,616 字节，SHA256 `AE64A95A801E66E5920BB1EDFF836CA501ED602BD8A23665DF784899B5B3AA0B`
+  - `dbyvenus.sys` 48,528 字节，SHA256 `51B0816E4784FF024761540C08754D2D34FD14738D0BA96613B6D20CB929A306`
+  - D3D11 UMD（`umd-dxvk/` 源码）：ARM64 `DB9C15C5…` / x64 `E1D84057…` / x86 `5181C36B…`
+- 正在排查的问题：Edge / 其他窗口拖动时左侧局部半透明闪屏；调整窗口大小时的延迟不跟手。
+  - `0x055D2`（DWM 自身 present 全同步）可**消除闪屏**，但 DWM 节拍从 ~73/s 掉到 ~58/s（拖动略掉帧）。
+  - `0x055I` 为最新试验版：消除了超时死锁指标（`dwm_wait tmo` → 0），但闪屏/左侧半透明与拖拽/缩放延迟体感仍在。
+- 完整时间线、实测数据与待排查问题见 `dby-gpu-v2/docs/`（重点：`EDGE_DRAG_RESIZE_2026-12-21.md`、`DATA_REPORT_0558_055C_2026-12-21.md`、`DATA_REPORT_055D_055D2_2026-12-22.md`、`REPORT_055H_2026-12-22.md`、`REPORT_055I_2026-12-22.md`）。
+
 ## 预编译发布包（Releases）
 
 为保持 Git 仓库轻量，完整预编译驱动包统一发布在 **[Releases](https://github.com/hhdy/matepad11-dby-w09-woa-drivers/releases)**：
 
-- `dby-gpu-v2-full-20261217.zip`：最新编译的 `dbygpu.sys`（`180,624` 字节，`2026-12-17`）、`dbyvenus.sys`（`40,336` 字节）及 ARM64 / x64 / x86 Turnip Vulkan、Zink OpenGL、DXVK D3D11/D3D11VA DLL 与安装脚本。
+- `dby-gpu-v2-full-20261217.zip`：`dbygpu.sys`（`180,624` 字节，`2026-12-17`）、`dbyvenus.sys`（`40,336` 字节）及 ARM64 / x64 / x86 Turnip Vulkan、Zink OpenGL、DXVK D3D11/D3D11VA DLL 与安装脚本。
+  - 注：仓库内 `packages/dby-gpu-v2/` 与 `dby-gpu-v2/` 源码已更新到 **0x055I**（见上「当前状态」）；该 Release 压缩包为 2026-12-17 的旧版。
   - **注意**：压缩包内（及 `packages/dby-gpu-v2/base_elishrgpu/`）已附带 `elishrgpu` 基础显示驱动包（`elishrgpu.inf` / `.cat` / `.sys`）。**MatePad 11（DBY-W09）目前也需要先安装该基础包**再运行 `install_dby_gpu.ps1`，等后续整个 GPU 驱动重新合并为一版后会删掉该依赖。
 - `dby-peripheral-drivers-v29-20261217.zip`：`dby-audio`、`dby-bt`、`dby-sensors`、`dby-touch`、`dby-wifibus` 的 `.sys` / `.inf` / `.cat` 安装包。
 - `dby-usb-platform-drivers-20261219.zip`（对应仓库内 `packages/pe-usb-drivers/`）：USB / Type-C / OTG / xHCI Filter / URS Ext 及 SM8250 Kona 平台基础驱动（`01_SCM`..`16_ResetProtection`、`inbox`、`otg`、`pep`、`urs-ext`、`xhci-filter` 与测试签名公钥证书）。

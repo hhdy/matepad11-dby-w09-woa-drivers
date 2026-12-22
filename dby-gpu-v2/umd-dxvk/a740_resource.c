@@ -608,8 +608,9 @@ VOID APIENTRY a740_create_resource(
     bool is_primary   = (pArgs->pPrimaryDesc != NULL);
     bool is_shared    = a740_is_shared_ddi_misc(pArgs->MiscFlags);
 
-    resource->base.IsPresentable = is_primary ? TRUE : FALSE;
-    resource->base.IsShared      = is_shared ? TRUE : FALSE;
+    resource->base.IsPresentable  = is_primary ? TRUE : FALSE;
+    resource->is_optional_primary = (is_primary && ((pArgs->pPrimaryDesc->Flags & 0x1u /* DXGI_DDI_PRIMARY_OPTIONAL */) != 0u)) ? TRUE : FALSE;
+    resource->base.IsShared       = is_shared ? TRUE : FALSE;
 
     /* Zero-copy Turnip Vulkan WSI Present-Only Shell: wrap the app's own Turnip
      * scanout BO directly into a WDDM KMD allocation with ZERO DXVK device,
@@ -737,7 +738,8 @@ VOID APIENTRY a740_create_resource(
             .BindFlags      = bind,
             .CPUAccessFlags = cpu_access,
             .MiscFlags      = a740_d11_normalize_dxvk_misc_flags(misc | shared_misc),
-            .TextureLayout  = D3D11_TEXTURE_LAYOUT_UNDEFINED,
+            .TextureLayout  = (usage == D3D11_USAGE_DEFAULT && cpu_access != 0u)
+                ? D3D11_TEXTURE_LAYOUT_ROW_MAJOR : D3D11_TEXTURE_LAYOUT_UNDEFINED,
         };
 
         uint32_t gem_bo = 0;
@@ -1461,23 +1463,28 @@ void a740_sync_estd_gdi_resource(A740D11Device *dev, A740D11Resource *res) {
             }
         } else if (res->estd_shadow && res->estd_shadow_size == total) {
             unsigned char *sh = (unsigned char *)res->estd_shadow;
-            UINT y_min = h, y_max = 0;
-            for (UINT y = 0; y < h; y++) {
-                size_t off = (size_t)y * (size_t)pitch;
-                if (memcmp(sh + off, src + off, pitch) != 0) {
-                    if (y < y_min) y_min = y;
-                    y_max = y;
+            /* 0x054A (U-H4): Single SIMD whole-buffer memcmp fast-path skips per-row scan when unchanged;
+             * when changed, scan inward from top and bottom to find exact dirty band [y_min, y_max]. */
+            if (memcmp(sh, src, total) != 0) {
+                UINT y_min = 0u, y_max = h - 1u;
+                while (y_min < h && memcmp(sh + (size_t)y_min * (size_t)pitch,
+                                           src + (size_t)y_min * (size_t)pitch, pitch) == 0) {
+                    y_min++;
                 }
-            }
-            if (y_min <= y_max) {
-                size_t off = (size_t)y_min * (size_t)pitch;
-                UINT band_h = (y_max - y_min) + 1u;
-                size_t band_bytes = (size_t)band_h * (size_t)pitch;
-                memcpy(sh + off, src + off, band_bytes);
-                D3D11_BOX box = { 0u, y_min, 0u, w, y_max + 1u, 1u };
-                ID3D11DeviceContext1_UpdateSubresource(
-                    dev->base.pCtx1, res->base.pResource, 0, &box,
-                    src + off, pitch, (UINT)band_bytes);
+                while (y_max > y_min && memcmp(sh + (size_t)y_max * (size_t)pitch,
+                                               src + (size_t)y_max * (size_t)pitch, pitch) == 0) {
+                    y_max--;
+                }
+                if (y_min <= y_max) {
+                    size_t off = (size_t)y_min * (size_t)pitch;
+                    UINT band_h = (y_max - y_min) + 1u;
+                    size_t band_bytes = (size_t)band_h * (size_t)pitch;
+                    memcpy(sh + off, src + off, band_bytes);
+                    D3D11_BOX box = { 0u, y_min, 0u, w, y_max + 1u, 1u };
+                    ID3D11DeviceContext1_UpdateSubresource(
+                        dev->base.pCtx1, res->base.pResource, 0, &box,
+                        src + off, pitch, (UINT)band_bytes);
+                }
             }
         } else {
             ID3D11DeviceContext1_UpdateSubresource(
