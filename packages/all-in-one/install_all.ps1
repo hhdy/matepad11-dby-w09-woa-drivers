@@ -1,4 +1,8 @@
 #Requires -RunAsAdministrator
+param(
+  [int]$AutoRebootSeconds = 0,
+  [switch]$SkipUsbBase
+)
 $ErrorActionPreference = "Continue"
 $root = Split-Path -Parent $MyInvocation.MyCommand.Path
 
@@ -19,27 +23,30 @@ foreach ($cer in @(
   }
 }
 
-Write-Host "`n[2/7] Installing USB / Type-C / SM8250 platform INF drivers..."
-Write-Host "  NOTE: If prompted for 'Windows On Andromeda Production PCA 2023', click 'Install anyway'."
-$usbDir = Join-Path $root "pe-usb-drivers"
-if (Test-Path $usbDir) {
-  Get-ChildItem $usbDir -Recurse -File -Filter "*.inf" | Sort-Object FullName | ForEach-Object {
-    Write-Host "  -> $($_.Name)"
-    pnputil /add-driver $_.FullName /install
+if (-not $SkipUsbBase) {
+  Write-Host "`n[2/7] Installing USB / Type-C / SM8250 platform INF drivers..."
+  Write-Host "  NOTE: If prompted for 'Windows On Andromeda Production PCA 2023', click 'Install anyway'."
+  $usbDir = Join-Path $root "pe-usb-drivers"
+  if (Test-Path $usbDir) {
+    Get-ChildItem $usbDir -Recurse -File -Filter "*.inf" | Sort-Object FullName | ForEach-Object {
+      Write-Host "  -> $($_.Name)"
+      pnputil /add-driver $_.FullName /install
+    }
   }
+} else {
+  Write-Host "`n[2/7] Skipping USB/Kona base INF install (-SkipUsbBase; already injected in WinPE)."
 }
 
-Write-Host "`n[3/7] Installing dby-otg.sys (USB OTG kernel service)..."
+Write-Host "`n[3/7] Ensuring dby-otg.sys (USB OTG kernel service)..."
 $otgSrc = Join-Path $root "pe-usb-drivers\otg\dby-otg.sys"
 $otgDst = "C:\Windows\System32\drivers\dby-otg.sys"
 if (Test-Path $otgSrc) {
-  sc.exe stop dby-otg | Out-Null
-  Copy-Item $otgSrc $otgDst -Force
   sc.exe query dby-otg | Out-Null
   if ($LASTEXITCODE -ne 0) {
+    Copy-Item $otgSrc $otgDst -Force
     sc.exe create dby-otg type= kernel start= system binPath= "\SystemRoot\System32\drivers\dby-otg.sys" DisplayName= "DBY-W09 USB OTG Driver"
   }
-  sc.exe start dby-otg
+  sc.exe start dby-otg | Out-Null
 }
 
 Write-Host "`n[4/7] Installing peripheral drivers (WiFi / BT / Touch / Sensors / Audio)..."
@@ -58,17 +65,16 @@ if (Test-Path $gpuInf) {
   pnputil /add-driver $gpuInf /install
 }
 
-Write-Host "`n[6/7] Installing dbyvenus.sys (Venus hardware video decode)..."
+Write-Host "`n[6/7] Ensuring dbyvenus.sys (Venus hardware video decode)..."
 $venusSrc = Join-Path $root "gpu\venus\dbyvenus.sys"
 $venusDst = "C:\Windows\System32\drivers\dbyvenus.sys"
 if (Test-Path $venusSrc) {
-  sc.exe stop dbyvenus | Out-Null
-  Copy-Item $venusSrc $venusDst -Force
   sc.exe query dbyvenus | Out-Null
   if ($LASTEXITCODE -ne 0) {
+    Copy-Item $venusSrc $venusDst -Force
     sc.exe create dbyvenus type= kernel start= auto binPath= "\SystemRoot\System32\drivers\dbyvenus.sys" DisplayName= "DBY-W09 Venus Video Decode"
   }
-  sc.exe start dbyvenus
+  sc.exe start dbyvenus | Out-Null
 }
 
 Write-Host "`n[7/7] Installing dby-pen-agent and dby-wltx (wireless pen charging)..."
@@ -82,6 +88,10 @@ try { Write-VolumeCache -DriveLetter C } catch {}
 Start-Sleep -Seconds 3
 
 Write-Host "`n================================================================"
-Write-Host " ALL DONE! Please reboot normally (do NOT force power-off)."
-Write-Host " 全部安装完成！请正常重启平板使所有驱动生效。"
+Write-Host " ALL DONE! 全部驱动安装完成！"
 Write-Host "================================================================"
+if ($AutoRebootSeconds -gt 0) {
+  Write-Host "Rebooting in $AutoRebootSeconds seconds... Press Ctrl+C to cancel."
+  Start-Sleep -Seconds $AutoRebootSeconds
+  shutdown /r /t 15
+}

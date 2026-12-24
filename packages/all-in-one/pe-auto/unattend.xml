@@ -1,0 +1,73 @@
+<?xml version="1.0" encoding="utf-8"?>
+<unattend xmlns="urn:schemas-microsoft-com:unattend" xmlns:wcm="http://schemas.microsoft.com/WMIConfig/2002/State">
+
+<settings pass="specialize">
+  <component name="Microsoft-Windows-Deployment" processorArchitecture="arm64" publicKeyToken="31bf3856ad364e35" language="neutral" versionScope="nonSxS">
+    <RunSynchronous>
+      <RunSynchronousCommand wcm:action="add">
+        <Order>1</Order><Description>Bypass OOBE network requirement</Description>
+        <Path>reg add "HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\OOBE" /v BypassNRO /t REG_DWORD /d 1 /f</Path>
+      </RunSynchronousCommand>
+      <RunSynchronousCommand wcm:action="add">
+        <Order>2</Order><Description>Disable UAC prompt for tablet touch friendliness</Description>
+        <Path>reg add "HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System" /v ConsentPromptBehaviorAdmin /t REG_DWORD /d 0 /f</Path>
+      </RunSynchronousCommand>
+      <RunSynchronousCommand wcm:action="add">
+        <Order>3</Order><Description>Disable Windows Update driver overwrite</Description>
+        <Path>reg add "HKLM\SOFTWARE\Policies\Microsoft\Windows\WindowsUpdate" /v ExcludeWUDriversInQualityUpdate /t REG_DWORD /d 1 /f</Path>
+      </RunSynchronousCommand>
+      <RunSynchronousCommand wcm:action="add">
+        <Order>4</Order><Description>Disable VBS</Description>
+        <Path>reg add "HKLM\SYSTEM\CurrentControlSet\Control\DeviceGuard" /v EnableVirtualizationBasedSecurity /t REG_DWORD /d 0 /f</Path>
+      </RunSynchronousCommand>
+      <RunSynchronousCommand wcm:action="add">
+        <Order>5</Order><Description>Disable HVCI</Description>
+        <Path>reg add "HKLM\SYSTEM\CurrentControlSet\Control\DeviceGuard\Scenarios\HypervisorEnforcedCodeIntegrity" /v Enabled /t REG_DWORD /d 0 /f</Path>
+      </RunSynchronousCommand>
+    </RunSynchronous>
+  </component>
+</settings>
+
+<settings pass="oobeSystem">
+  <component name="Microsoft-Windows-International-Core" processorArchitecture="arm64" publicKeyToken="31bf3856ad364e35" language="neutral" versionScope="nonSxS">
+    <InputLocale>0804:00000804</InputLocale>
+    <SystemLocale>zh-CN</SystemLocale>
+    <UILanguage>zh-CN</UILanguage>
+    <UILanguageFallback>en-US</UILanguageFallback>
+    <UserLocale>zh-CN</UserLocale>
+  </component>
+
+  <component name="Microsoft-Windows-Shell-Setup" processorArchitecture="arm64" publicKeyToken="31bf3856ad364e35" language="neutral" versionScope="nonSxS">
+    <AutoLogon>
+      <Enabled>true</Enabled>
+      <Username>Administrator</Username>
+      <LogonCount>9999</LogonCount>
+      <Password><Value></Value><PlainText>true</PlainText></Password>
+    </AutoLogon>
+
+    <FirstLogonCommands>
+      <SynchronousCommand wcm:action="add">
+        <Order>1</Order><Description>Enable tablet touch keyboard auto-invoke</Description>
+        <CommandLine>cmd /c reg add "HKCU\SOFTWARE\Microsoft\TabletTip\1.7" /v EnableDesktopModeAutoInvoke /t REG_DWORD /d 1 /f &amp; reg add "HKCU\SOFTWARE\Microsoft\Windows\CurrentVersion\Explorer\Advanced" /v HideFileExt /t REG_DWORD /d 0 /f</CommandLine>
+      </SynchronousCommand>
+      <SynchronousCommand wcm:action="add">
+        <Order>2</Order><Description>Keep testsigning enabled and disable WinRE</Description>
+        <CommandLine>cmd /c mountvol S: /S &amp; bcdedit /store S:\EFI\Microsoft\Boot\BCD /set {bootmgr} displayorder {default} &amp; bcdedit /store S:\EFI\Microsoft\Boot\BCD /set {bootmgr} displaybootmenu no &amp; bcdedit /store S:\EFI\Microsoft\Boot\BCD /timeout 0 &amp; bcdedit /store S:\EFI\Microsoft\Boot\BCD /set {default} testsigning on &amp; bcdedit /store S:\EFI\Microsoft\Boot\BCD /set {default} nointegritychecks on &amp; bcdedit /store S:\EFI\Microsoft\Boot\BCD /set {default} bootstatuspolicy ignoreallfailures &amp; bcdedit /store S:\EFI\Microsoft\Boot\BCD /set {default} recoveryenabled no &amp; mountvol S: /D &amp; reagentc /disable 2&gt;nul &amp; exit /b 0</CommandLine>
+      </SynchronousCommand>
+    </FirstLogonCommands>
+
+    <OOBE>
+      <HideEULAPage>true</HideEULAPage>
+      <HideLocalAccountScreen>true</HideLocalAccountScreen>
+      <HideOEMRegistrationScreen>true</HideOEMRegistrationScreen>
+      <HideOnlineAccountScreens>true</HideOnlineAccountScreens>
+      <HideWirelessSetupInOOBE>true</HideWirelessSetupInOOBE>
+      <ProtectYourPC>3</ProtectYourPC>
+    </OOBE>
+
+    <UserAccounts>
+      <AdministratorPassword><Value></Value><PlainText>true</PlainText></AdministratorPassword>
+    </UserAccounts>
+  </component>
+</settings>
+</unattend>

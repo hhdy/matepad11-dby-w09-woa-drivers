@@ -65,14 +65,24 @@ certutil -addstore -f TrustedPublisher "C:\dby_pkg\DBY-W09-Test-Driver-CA.cer"
 
 ## 第四部分：安装全套驱动（v2026.12.25）
 
-### 推荐方式：直接使用一键整合包（解决首次开机无触摸/无 USB 拓展坞鼠标问题）
+### 推荐方式：制作全自动装机 WinPE（全程零触摸、零鼠标自动装完驱动）
 
-直接从 Release [v2026.12.25](https://github.com/hhdy/matepad11-dby-w09-woa-drivers/releases/tag/v2026.12.25) 下载 **`DBY-W09-All-In-One-Drivers-v2026.12.25.zip`** 并解压：
+由于裸 WinPE 与未装驱动的 Windows 都没有触摸和 USB OTG，整合包 `DBY-W09-All-In-One-Drivers-v2026.12.25.zip` 内置了 **`pe-auto/` 全自动接力装机套件**（`startnet.cmd`、`auto_dby.cmd`、`unattend.xml`）与电脑端制作脚本 **`0_电脑端制作全自动WinPE(boot.wim).bat`**：
 
-1. **进系统前（WinPE 或另一台 Windows 电脑挂载平板系统盘后）**：运行 **`1_WinPE离线注入驱动.bat`**，按提示输入目标 Windows 盘符（如 `D`）与 ESP 盘符（如 `S`）。
-   - 脚本会自动离线注入 USB / Type-C / 平台 / 触摸 / 外设 / GPU 驱动，**离线把 `dby-otg.sys`（`Start=1`）和 `dbyvenus.sys` 写入离线 `SYSTEM` 注册表**，并离线导入两套测试公钥证书与开启 `testsigning on`。
-   - 这样**首次开机（包括 OOBE 阶段）就能直接使用触摸屏和 USB 拓展坞/鼠标**，不会再卡在“没有鼠标点不了安装窗口”。
-2. **首次进入 Windows 桌面后**：打开 `C:\DBY_Drivers\`，右键**以管理员身份运行 `2_进系统后一键安装全部驱动(管理员运行).bat`**，自动补齐手写笔服务（`dby-pen-agent`）、无线充电驱动（`dby-wltx`）并刷新磁盘缓存后重启即可。
+1. **制作全自动 `boot.wim`（任选其一）**
+   - **Windows 电脑**：解压整合包，右键以管理员身份运行 **`0_电脑端制作全自动WinPE(boot.wim).bat`**，拖入原版无驱动 WinPE 的 `boot.wim` 路径，脚本会自动挂载、替换 `startnet.cmd`、放入 `auto_dby.cmd` 与整套 `DBY_Drivers\` 并提交保存。
+   - **Ubuntu / Linux（平板或电脑）**：
+     ```bash
+     sudo wimlib-imagex update /boot/sources/boot.wim 1 --command="add ./pe-auto/startnet.cmd /Windows/System32/startnet.cmd"
+     sudo wimlib-imagex update /boot/sources/boot.wim 1 --command="add ./pe-auto/auto_dby.cmd /Windows/System32/auto_dby.cmd"
+     sudo wimlib-imagex update /boot/sources/boot.wim 1 --command="add ./ /DBY_Drivers"
+     ```
+2. **部署 WinPE 引导并首次开机（全程免点击）**
+   - 将改好的 `boot.wim` 放到平板 ESP 分区 `/sources/boot.wim`，并把刚释放好的 Windows 分区里的 `Windows\Boot\EFI\bootmgfw.efi`、`Windows\Boot\DVD\EFI\BCD`、`Windows\Boot\DVD\EFI\boot.sdi` 分别拷到 ESP 的 `/EFI/Microsoft/Boot/` 与 `/Boot/`。
+   - 重启平板进入 Windows 引导，**全程不用触摸也不用接鼠标**：
+     1. WinPE 自动运行 `auto_dby.cmd`：加载存储驱动 → 离线导入 `dby_ca.reg` 与 `elish_ca.reg` → 离线注入 USB/平台/触摸与 `dby-otg.sys`（`Start=1`）/`dbyvenus.sys` → 复制 `unattend.xml` 与 `DBY_Drivers\` → 注册 `RunOnce` → 自动重写 ESP 的 Windows UEFI BCD（开 `testsigning on`）并自动重启。
+     2. Windows 自动通过 `unattend.xml` 跳过 OOBE 登录 `Administrator` 桌面，随后 `RunOnce` 自动弹出 `install_all.ps1` 装完 GPU、音频、蓝牙、传感器、手写笔服务与无线充电驱动，30 秒倒计时后自动重启完成全部安装。
+3. **如果已进入带触摸/鼠标的 WinPE 或 Windows 桌面**：也可直接运行整合包根目录的 `1_WinPE离线注入驱动.bat` 或 `2_进系统后一键安装全部驱动(管理员运行).bat`。
 
 ---
 
