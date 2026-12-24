@@ -1,4 +1,4 @@
-# 华为 MatePad 11 2021（DBY-W09 / SM8250）Windows on ARM 驱动合集
+﻿# 华为 MatePad 11 2021（DBY-W09 / SM8250）Windows on ARM 驱动合集
 
 本仓库收录华为 MatePad 11 2021（`DBY-W09`，高通骁龙 865 / SM8250 Kona，Adreno 650，12 GB RAM，`NT36523` 2560×1600 @ 120 Hz）运行 **Windows 11 ARM64** 所需的全部当前版本驱动源码、ACPI 定义与可安装驱动包。
 
@@ -30,6 +30,8 @@
 ## 预编译发布包（Releases）
 
 为保持 Git 仓库轻量，完整预编译驱动包统一发布在 **[Releases](https://github.com/hhdy/matepad11-dby-w09-woa-drivers/releases)**（最新：`v2026.12.25`）：
+
+- **`DBY-W09-All-In-One-Drivers-v2026.12.25.zip`（推荐首选，56.26 MB）**：**一键整合包**，已合并全部驱动、公钥测试证书与中英文脚本。内含 `1_WinPE离线注入驱动.bat`（离线注入 USB/触摸/平台/GPU 并离线注册 `dby-otg.sys` 与测试证书，**首次开机即可直接用触摸和 USB 拓展坞/鼠标**）与 `2_进系统后一键安装全部驱动(管理员运行).bat`（进桌面后右键管理员运行一键补齐手写笔服务与无线充电）。
 
 - `dby-a650-sheng-full-20261225.zip`：**统一独立版 Adreno 650 GPU 全栈包**，内置独立 `dbygpu.inf`（`2.19.5.12`）、`dbygpu.cat`、`dbygpu.sys`（`361,360` 字节，`2026-12-23`）、ARM64/x64/x86 D3D11（DXVK）/ D3D12（vkd3d-proton）/ OpenGL（Zink + Freedreno）/ Turnip Vulkan DLL 及最新 `venus/dbyvenus.sys`（`51,088` 字节，已修复 `IRP_MJ_CLEANUP` 按句柄清理）。已无需 `base_elishrgpu`，直接通过 `pnputil /add-driver dbygpu.inf /install` 安装。
 - `dby-peripheral-drivers-20261225.zip`：最新外设驱动合集，含 `dby-audio`、`dby-bt`（v1008）、`dby-sensors`、`dby-touch`（v40）、`dby-wifibus-fix`、`dby-pen-agent` 与新增的 `dby-wltx`（无线充电驱动）。

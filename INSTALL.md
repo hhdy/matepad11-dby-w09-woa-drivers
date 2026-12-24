@@ -1,4 +1,4 @@
-# 华为 MatePad 11 2021（DBY-W09）Windows 11 ARM64 安装教程（v2026.12.25）
+﻿# 华为 MatePad 11 2021（DBY-W09）Windows 11 ARM64 安装教程（v2026.12.25）
 
 本教程面向 **华为 MatePad 11 2021（`DBY-W09`，SM8250 Kona）**，按从准备到验收的顺序说明如何配合本仓库（`v2026.12.25`）与 [matepad11-dby-w09-uefi](https://github.com/hhdy/matepad11-dby-w09-uefi) 部署 Windows 11 ARM64。
 
@@ -64,6 +64,19 @@ certutil -addstore -f TrustedPublisher "C:\dby_pkg\DBY-W09-Test-Driver-CA.cer"
 ---
 
 ## 第四部分：安装全套驱动（v2026.12.25）
+
+### 推荐方式：直接使用一键整合包（解决首次开机无触摸/无 USB 拓展坞鼠标问题）
+
+直接从 Release [v2026.12.25](https://github.com/hhdy/matepad11-dby-w09-woa-drivers/releases/tag/v2026.12.25) 下载 **`DBY-W09-All-In-One-Drivers-v2026.12.25.zip`** 并解压：
+
+1. **进系统前（WinPE 或另一台 Windows 电脑挂载平板系统盘后）**：运行 **`1_WinPE离线注入驱动.bat`**，按提示输入目标 Windows 盘符（如 `D`）与 ESP 盘符（如 `S`）。
+   - 脚本会自动离线注入 USB / Type-C / 平台 / 触摸 / 外设 / GPU 驱动，**离线把 `dby-otg.sys`（`Start=1`）和 `dbyvenus.sys` 写入离线 `SYSTEM` 注册表**，并离线导入两套测试公钥证书与开启 `testsigning on`。
+   - 这样**首次开机（包括 OOBE 阶段）就能直接使用触摸屏和 USB 拓展坞/鼠标**，不会再卡在“没有鼠标点不了安装窗口”。
+2. **首次进入 Windows 桌面后**：打开 `C:\DBY_Drivers\`，右键**以管理员身份运行 `2_进系统后一键安装全部驱动(管理员运行).bat`**，自动补齐手写笔服务（`dby-pen-agent`）、无线充电驱动（`dby-wltx`）并刷新磁盘缓存后重启即可。
+
+---
+
+### 手动分步方式（如分别下载了单独压缩包）
 
 将三个 Release 压缩包解压至本地目录（下文以 `C:\dby_pkg\` 为例）。
 
