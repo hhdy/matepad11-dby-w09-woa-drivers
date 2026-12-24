@@ -1507,13 +1507,25 @@ static NTSTATUS DispatchIoctl(PDEVICE_OBJECT dev, PIRP irp)
             st = STATUS_SUCCESS;
         }
     } else {
-        st = VenusDecHandleIoctl(code, irp->AssociatedIrp.SystemBuffer, inLen, outLen, &infoBytes);
+        st = VenusDecHandleIoctl(sp->FileObject, code, irp->AssociatedIrp.SystemBuffer,
+                                 inLen, outLen, &infoBytes);
     }
 
     irp->IoStatus.Status = st;
     irp->IoStatus.Information = infoBytes;
     IoCompleteRequest(irp, IO_NO_INCREMENT);
     return st;
+}
+
+static NTSTATUS DispatchCleanup(PDEVICE_OBJECT dev, PIRP irp)
+{
+    PIO_STACK_LOCATION sp = IoGetCurrentIrpStackLocation(irp);
+    UNREFERENCED_PARAMETER(dev);
+    VenusDecCleanupFileObject(sp->FileObject);
+    irp->IoStatus.Status = STATUS_SUCCESS;
+    irp->IoStatus.Information = 0;
+    IoCompleteRequest(irp, IO_NO_INCREMENT);
+    return STATUS_SUCCESS;
 }
 
 static VOID DriverUnload(PDRIVER_OBJECT drv)
@@ -1587,6 +1599,7 @@ NTSTATUS DriverEntry(PDRIVER_OBJECT drv, PUNICODE_STRING regPath)
 
     drv->MajorFunction[IRP_MJ_CREATE]         = DispatchCreateClose;
     drv->MajorFunction[IRP_MJ_CLOSE]          = DispatchCreateClose;
+    drv->MajorFunction[IRP_MJ_CLEANUP]        = DispatchCleanup;
     drv->MajorFunction[IRP_MJ_DEVICE_CONTROL] = DispatchIoctl;
     drv->DriverUnload                         = DriverUnload;
 

@@ -10,7 +10,7 @@ New-Item -ItemType Directory -Force $objd,$pkg | Out-Null
 $vcBin = 'D:\\VSBuildTools\\VC\\Tools\\MSVC\\14.44.35207\\bin\\Hostx64\\arm64'
 $kit   = 'C:\\Program Files (x86)\\Windows Kits\\10'
 $ver   = '10.0.26100.0'
-$inc   = @("$kit\\Include\\$ver\\km", "$kit\\Include\\$ver\\km\\crt", "$kit\\Include\\$ver\\shared", $venus, "$v2\\umd-dxvk")
+$inc   = @("$kit\\Include\\$ver\\km", "$kit\\Include\\$ver\\km\\crt", "$kit\\Include\\$ver\\shared", $venus, "$v2\\umd-dxvk", "$v2\\dby-a650-sheng\\src")
 $defs  = @('_ARM64_', 'ARM64', '_WIN64', 'STD_CALL', 'CONDITION_HANDLING=1', 'NT_INST=0',
     'WIN32=100', '_NT1X_=100', 'WINNT=1', '_WIN32_WINNT=0x0A00', 'WINVER=0x0A00',
     'NTDDI_VERSION=0x0A000008', 'POOL_NX_OPTIN=1', '_USE_DECLSPECS_FOR_SAL=1')

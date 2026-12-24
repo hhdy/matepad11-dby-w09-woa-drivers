@@ -13,8 +13,7 @@ $ver   = '10.0.26100.0'
 $inc   = @("$kit\Include\$ver\km", "$kit\Include\$ver\km\crt", "$kit\Include\$ver\shared", $hw, $wddm)
 $defs  = @('_ARM64_', 'ARM64', '_WIN64', 'STD_CALL', 'CONDITION_HANDLING=1', 'NT_INST=0',
     'WIN32=100', '_NT1X_=100', 'WINNT=1', '_WIN32_WINNT=0x0A00', 'WINVER=0x0A00',
-    'NTDDI_VERSION=0x0A000008', 'POOL_NX_OPTIN=1', '_USE_DECLSPECS_FOR_SAL=1',
-    'DXGKDDI_INTERFACE_VERSION=0x5023')
+    'NTDDI_VERSION=0x0A000008', 'POOL_NX_OPTIN=1', '_USE_DECLSPECS_FOR_SAL=1')
 $clArgs = @('/nologo', '/c', '/kernel', '/Zi', '/W4', '/WX', '/O2', '/Oy-', '/GS-', '/Gy', '/GF',
     '/Zp8', '/Zc:wchar_t-', '/Zc:forScope', '/Zc:inline', '/fp:precise', '/Qspectre',
     '/wd4146', '/wd4214', '/wd4201', '/wd4324', '/FS', "/Fd$out\dbygpu.pdb") +
@@ -28,6 +27,18 @@ $objs += "$objd\dbygpu.obj"
 & "$vcBin\cl.exe" @clArgs "/Fo$objd\msm_bo_sync.obj" "$wddm\msm_bo_sync.c"
 if ($LASTEXITCODE -ne 0) { throw 'cl failed on msm_bo_sync.c' }
 $objs += "$objd\msm_bo_sync.obj"
+
+& "$vcBin\cl.exe" @clArgs "/Fo$objd\a650_preempt.obj" "$wddm\a650_preempt.c"
+if ($LASTEXITCODE -ne 0) { throw 'cl failed on a650_preempt.c' }
+$objs += "$objd\a650_preempt.obj"
+
+& "$vcBin\cl.exe" @clArgs "/Fo$objd\dpu6_mpo.obj" "$wddm\dpu6_mpo.c"
+if ($LASTEXITCODE -ne 0) { throw 'cl failed on dpu6_mpo.c' }
+$objs += "$objd\dpu6_mpo.obj"
+
+& "$vcBin\cl.exe" @clArgs "/Fo$objd\dby_dp.obj" "$wddm\dby_dp.c"
+if ($LASTEXITCODE -ne 0) { throw 'cl failed on dby_dp.c' }
+$objs += "$objd\dby_dp.obj"
 
 foreach ($f in @('gpu_boot.c', 'gmu_fw.c', 'gmu_boot.c', 'gmu_hfi.c', 'gpu_smmu.c', 'gmu_run.c', 'gpu_cp.c')) {
     $o1 = "$objd\" + [IO.Path]::GetFileNameWithoutExtension($f) + '.obj'

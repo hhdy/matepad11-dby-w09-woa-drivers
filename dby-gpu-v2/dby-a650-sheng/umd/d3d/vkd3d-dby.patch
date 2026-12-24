@@ -1,0 +1,281 @@
+diff --git a/include/vkd3d.h b/include/vkd3d.h
+index b0fb079..931c861 100644
+--- a/include/vkd3d.h
++++ b/include/vkd3d.h
+@@ -142,6 +142,12 @@ HRESULT vkd3d_create_versioned_root_signature_deserializer(const void *data, SIZ
+ HRESULT vkd3d_create_versioned_root_signature_deserializer_for_subobject(const void *data, SIZE_T data_size,
+         LPCWSTR subobject_name, REFIID iid, void **deserializer);
+ 
++HRESULT vkd3d_get_resource_subresource_layout(ID3D12Resource *resource, unsigned int subresource,
++        UINT64 *offset, UINT64 *row_pitch, UINT64 *depth_pitch);
++HRESULT vkd3d_flush_resource_cpu_writes(ID3D12Resource *resource);
++HRESULT vkd3d_acquire_resource_cpu_pointer(ID3D12Resource *resource, void **ptr);
++void vkd3d_clear_root_arguments(ID3D12GraphicsCommandList *command_list);
++
+ #ifdef __cplusplus
+ }
+ #endif  /* __cplusplus */
+diff --git a/libs/meson.build b/libs/meson.build
+index f114606..6d7c1a8 100644
+--- a/libs/meson.build
++++ b/libs/meson.build
+@@ -1,5 +1,3 @@
+ subdir('vkd3d-common')
+ subdir('vkd3d-shader')
+-subdir('vkd3d')
+-subdir('d3d12core')
+-subdir('d3d12')
++subdir('vkd3d') # WDDM UMD static only
+diff --git a/libs/vkd3d-shader/dxil.c b/libs/vkd3d-shader/dxil.c
+index 4ede97d..0990caf 100644
+--- a/libs/vkd3d-shader/dxil.c
++++ b/libs/vkd3d-shader/dxil.c
+@@ -437,7 +437,10 @@ static dxil_spv_bool dxil_output_remap(void *userdata, const dxil_spv_d3d_stream
+         const struct vkd3d_shader_transform_feedback_element *e = &xfb_info->elements[i];
+ 
+         /* TODO: Stream index matching? */
+-        if (!ascii_strcasecmp(e->semantic_name, d3d_output->semantic) && e->semantic_index == d3d_output->semantic_index)
++        if (e->semantic_name && (!strcmp(e->semantic_name, "__WDDM_REG__")
++                ? e->semantic_index == 4 * d3d_output->start_row + d3d_output->start_col
++                : (!ascii_strcasecmp(e->semantic_name, d3d_output->semantic)
++                    && e->semantic_index == d3d_output->semantic_index)))
+         {
+             xfb_element = e;
+             break;
+diff --git a/libs/vkd3d/d3dkmt.c b/libs/vkd3d/d3dkmt.c
+index 8fabb24..882243e 100644
+--- a/libs/vkd3d/d3dkmt.c
++++ b/libs/vkd3d/d3dkmt.c
+@@ -20,7 +20,7 @@
+ #include "vkd3d_private.h"
+ #include "vkd3d_d3dkmt.h"
+ 
+-#ifdef _WIN32
++#if defined(_WIN32) && !defined(VKD3D_WDDM_UMD)
+ 
+ void d3d12_device_open_kmt(struct d3d12_device *device)
+ {
+@@ -446,4 +446,10 @@ void d3d12_resource_close_export_kmt(struct d3d12_resource *resource, struct d3d
+ {
+ }
+ 
++HRESULT d3d12_device_open_resource_descriptor(struct d3d12_device *device, HANDLE handle, D3D12_RESOURCE_DESC1 *desc)
++{
++    (void)device; (void)handle; (void)desc;
++    return E_NOTIMPL;
++}
++
+ #endif /* _WIN32 */
+diff --git a/libs/vkd3d/meson.build b/libs/vkd3d/meson.build
+index 2ed3fc3..dd293a2 100644
+--- a/libs/vkd3d/meson.build
++++ b/libs/vkd3d/meson.build
+@@ -91,7 +91,9 @@ vkd3d_src = [
+   'swapchain.c',
+   'queue_timeline.c',
+   'address_binding_tracker.c',
+-  'workgraphs.c'
++  'workgraphs.c',
++  'wddm_bridge_helpers.c',
++  'a740_d12_vkd3d.c'
+ ]
+ 
+ if enable_renderdoc
+diff --git a/libs/vkd3d/state.c b/libs/vkd3d/state.c
+index 8a552e2..2a421f8 100644
+--- a/libs/vkd3d/state.c
++++ b/libs/vkd3d/state.c
+@@ -2863,7 +2863,8 @@ static struct vkd3d_shader_transform_feedback_info *vkd3d_shader_transform_feedb
+     xfb_info->elements = new_entries;
+ 
+     for (i = 0; i < so_desc->NumEntries; i++, num_duped++)
+-        if (!(new_entries[i].semantic_name = vkd3d_strdup(new_entries[i].semantic_name)))
++        if (new_entries[i].semantic_name &&
++                !(new_entries[i].semantic_name = vkd3d_strdup(new_entries[i].semantic_name)))
+             goto fail;
+ 
+     xfb_info->buffer_stride_count = so_desc->NumStrides;
+@@ -5174,6 +5175,48 @@ static bool vkd3d_validate_shader_io_signatures(VkShaderStageFlagBits output_sta
+ 
+         out_element = vkd3d_shader_find_signature_element(out_sig, in_element->semantic_name,
+                 in_element->semantic_index, in_element->stream_index);
++        {
++            bool is_wddm_reg = (in_element->semantic_name && !strcmp(in_element->semantic_name, "__WDDM_REG__"));
++            if (!is_wddm_reg)
++            {
++                unsigned int m;
++                for (m = 0; m < out_sig->element_count; ++m)
++                {
++                    if (out_sig->elements[m].semantic_name && !strcmp(out_sig->elements[m].semantic_name, "__WDDM_REG__"))
++                    {
++                        is_wddm_reg = true;
++                        break;
++                    }
++                }
++            }
++            if (is_wddm_reg && (!out_element || ((in_element->mask & ~out_element->mask & 0xf) != 0)))
++            {
++                unsigned int k;
++                unsigned int covered_mask = 0u;
++                const struct vkd3d_shader_signature_element *best = NULL;
++                for (k = 0; k < out_sig->element_count; ++k)
++                {
++                    const struct vkd3d_shader_signature_element *oe = &out_sig->elements[k];
++                    if (oe->register_index == in_element->register_index &&
++                            oe->stream_index == in_element->stream_index)
++                    {
++                        if ((in_element->mask & ~oe->mask & 0xf) == 0)
++                        {
++                            best = oe;
++                            break;
++                        }
++                        if (oe->component_type == in_element->component_type &&
++                                oe->min_precision == in_element->min_precision)
++                            covered_mask |= (oe->mask & 0xf);
++                    }
++                }
++                if (best)
++                    out_element = best;
++                else if (input_stage != VK_SHADER_STAGE_TESSELLATION_EVALUATION_BIT &&
++                        ((in_element->mask & ~covered_mask & 0xf) == 0) && covered_mask != 0u)
++                    continue;
++            }
++        }
+ 
+         if (!out_element)
+         {
+@@ -5224,9 +5267,24 @@ static bool vkd3d_validate_shader_io_signatures(VkShaderStageFlagBits output_sta
+             if (!vkd3d_shader_find_signature_element(in_sig, out_element->semantic_name,
+                     out_element->semantic_index, out_element->stream_index))
+             {
+-                WARN("Hull shader output %s%u not consumed by domain shader.\n",
+-                        out_element->semantic_name, out_element->semantic_index);
+-                return false;
++                bool hs_found = false;
++                unsigned int k;
++                for (k = 0; k < in_sig->element_count; ++k)
++                {
++                    if (in_sig->elements[k].register_index == out_element->register_index &&
++                            in_sig->elements[k].stream_index == out_element->stream_index &&
++                            ((out_element->mask & ~in_sig->elements[k].mask & 0xf) == 0))
++                    {
++                        hs_found = true;
++                        break;
++                    }
++                }
++                if (!hs_found)
++                {
++                    WARN("Hull shader output %s%u not consumed by domain shader.\n",
++                            out_element->semantic_name, out_element->semantic_index);
++                    return false;
++                }
+             }
+         }
+     }
+@@ -5288,8 +5346,11 @@ static bool vkd3d_validate_vertex_input_signature(const struct vkd3d_shader_sign
+ 
+         for (j = 0; j < input_layout->NumElements; j++)
+         {
+-            if (!ascii_strcasecmp(e->semantic_name, input_layout->pInputElementDescs[j].SemanticName) &&
+-                    e->semantic_index == input_layout->pInputElementDescs[j].SemanticIndex)
++            if ((input_layout->pInputElementDescs[j].SemanticName &&
++                    !strcmp(input_layout->pInputElementDescs[j].SemanticName, "__WDDM_REG__") &&
++                    e->register_index == input_layout->pInputElementDescs[j].SemanticIndex) ||
++                (!ascii_strcasecmp(e->semantic_name, input_layout->pInputElementDescs[j].SemanticName) &&
++                    e->semantic_index == input_layout->pInputElementDescs[j].SemanticIndex))
+             {
+                 found = true;
+                 break;
+@@ -5889,7 +5950,22 @@ static HRESULT d3d12_pipeline_state_init_graphics_create_info(struct d3d12_pipel
+             goto fail;
+         }
+ 
+-        if (!(signature_element = vkd3d_shader_find_signature_element(&vs_input_signature,
++        if (e->SemanticName && !strcmp(e->SemanticName, "__WDDM_REG__"))
++        {
++            unsigned int k;
++            signature_element = NULL;
++            for (k = 0; k < vs_input_signature.element_count; ++k)
++            {
++                if (vs_input_signature.elements[k].register_index == e->SemanticIndex)
++                {
++                    signature_element = &vs_input_signature.elements[k];
++                    break;
++                }
++            }
++            if (!signature_element)
++                continue;
++        }
++        else if (!(signature_element = vkd3d_shader_find_signature_element(&vs_input_signature,
+                 e->SemanticName, e->SemanticIndex, 0)))
+             continue;
+ 
+diff --git a/libs/vkd3d/vkd3d_private.h b/libs/vkd3d/vkd3d_private.h
+index 058cad1..7fbacf1 100644
+--- a/libs/vkd3d/vkd3d_private.h
++++ b/libs/vkd3d/vkd3d_private.h
+@@ -801,9 +801,15 @@ enum vkd3d_allocation_flag
+     VKD3D_ALLOCATION_FLAG_REQUIRE_ALIGNED_GPU_ADDRESS = (1u << 8),
+ };
+ 
++#ifdef VKD3D_WDDM_UMD
++#define VKD3D_MEMORY_CHUNK_SIZE (VKD3D_VA_BLOCK_SIZE * 4)
++#define VKD3D_MEMORY_IMAGE_HEAP_SUBALLOCATE_THRESHOLD (8 * 1024 * 1024)
++#define VKD3D_MEMORY_LARGE_CHUNK_SIZE (VKD3D_MEMORY_IMAGE_HEAP_SUBALLOCATE_THRESHOLD * 2)
++#else
+ #define VKD3D_MEMORY_CHUNK_SIZE (VKD3D_VA_BLOCK_SIZE * 8)
+ #define VKD3D_MEMORY_IMAGE_HEAP_SUBALLOCATE_THRESHOLD (8 * 1024 * 1024)
+ #define VKD3D_MEMORY_LARGE_CHUNK_SIZE (VKD3D_MEMORY_IMAGE_HEAP_SUBALLOCATE_THRESHOLD * 4)
++#endif
+ 
+ struct vkd3d_memory_chunk;
+ 
+diff --git a/meson.build b/meson.build
+index 89c5d23..f2794cd 100644
+--- a/meson.build
++++ b/meson.build
+@@ -31,7 +31,7 @@ add_project_arguments('-D_GNU_SOURCE',   language : 'c')
+ add_project_arguments('-DPACKAGE_VERSION="' + meson.project_version() + '"',   language : 'c')
+ 
+ if vkd3d_platform == 'windows'
+-  add_project_arguments('-D_WIN32_WINNT=0x600', language : 'c')
++  add_project_arguments('-D_WIN32_WINNT=0x0A00', '-DVKD3D_WDDM_UMD=1', language : 'c')
+ endif
+ 
+ if enable_profiling
+@@ -102,7 +102,6 @@ if vkd3d_platform == 'linux' or vkd3d_platform == 'android'
+   lib_dl           = vkd3d_compiler.find_library('dl')
+   vkd3d_extra_libs = [ lib_dl, threads_dep ]
+ elif vkd3d_platform == 'windows'
+-  lib_dxgi         = vkd3d_compiler.find_library('dxgi')
+   lib_gdi32        = vkd3d_compiler.find_library('gdi32')
+   lib_version      = vkd3d_compiler.find_library('version')
+   lib_pathcch      = vkd3d_compiler.find_library('pathcch')
+@@ -111,10 +110,9 @@ else
+   error('Unknown platform')
+ endif
+ 
+-add_project_arguments(vkd3d_compiler.get_supported_arguments([
++vkd3d_arch_c_args = (cpu_family == 'x86' or cpu_family == 'x86_64') ? ['-msse', '-msse2'] : []
++add_project_arguments(vkd3d_compiler.get_supported_arguments(vkd3d_arch_c_args + [
+     '-fvisibility=hidden',
+-    '-msse',
+-    '-msse2',
+     # For some reason, the use of VLAs isn't in all+extra+pedantic
+     # We don't want to use these accidentally from consts...
+     '-Wvla',
+@@ -191,13 +189,7 @@ dxil_spirv_dep = dxil_spirv.get_variable('dxil_spirv_dep')
+ subdir('include')
+ subdir('libs')
+ 
+-if vkd3d_platform == 'windows'
+-  # MinGW LD on x86 emits incorrect implib with ordinal suffixes.
+-  # As a workaround, just link to the system D3D12.
+-  lib_d3d12 = vkd3d_compiler.find_library('d3d12')
+-else
+-  lib_d3d12 = d3d12_dep
+-endif
++lib_d3d12 = vkd3d_dep
+ 
+ if vkd3d_platform == 'linux' or vkd3d_platform == 'android'
+   pkg = import('pkgconfig')

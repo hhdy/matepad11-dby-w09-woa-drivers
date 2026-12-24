@@ -1,0 +1,122 @@
+﻿{
+    "generated_at":  "2026-12-23T16:52:27.3438705+08:00",
+    "cert_sha1":  "235BD4CDD2173AF4109F7F944599755972F2E847",
+    "file_count":  23,
+    "files":  [
+                  {
+                      "name":  "dby_d3d11umd.dll",
+                      "bytes":  6187008,
+                      "sha256":  "f1644eebbc40945fc17685ab6f55ebc3bb75024348674956c02707fa9115631d"
+                  },
+                  {
+                      "name":  "dby_d3d11umd_x64.dll",
+                      "bytes":  6635008,
+                      "sha256":  "b321d324ea3df76df34ccad2b87c1d525e506481d9ad23245f03c3dcdbf96884"
+                  },
+                  {
+                      "name":  "dby_d3d11umd_x86.dll",
+                      "bytes":  8278016,
+                      "sha256":  "106cf91b91c4ce58ba5fc1d66094c62dc65e552b82a8668006446dfbc149a31d"
+                  },
+                  {
+                      "name":  "dby_d3d12umd.dll",
+                      "bytes":  6085120,
+                      "sha256":  "5592dbd0aa1ac857ba18814576845122b9b350443de7b88d22ccb30aeb02b918"
+                  },
+                  {
+                      "name":  "dby_d3d12umd_x64.dll",
+                      "bytes":  6581760,
+                      "sha256":  "a9123693b08e6ca0537e3b7d160eaa47433aff41f6fd991b2861297f607082b4"
+                  },
+                  {
+                      "name":  "dby_d3d12umd_x86.dll",
+                      "bytes":  6282752,
+                      "sha256":  "06ce1001f90fec51ceba8801cecaafc733671fc16557fe63a5e09de328e80371"
+                  },
+                  {
+                      "name":  "dby_ogl.dll",
+                      "bytes":  29696,
+                      "sha256":  "11c368964b8c616aaaf9c70c80484cadb43cb230042d3686ef200d355c0df9d6"
+                  },
+                  {
+                      "name":  "dby_ogl_freedreno.dll",
+                      "bytes":  16051200,
+                      "sha256":  "6be3749bdf440f07eefaa5821c95e46b952c7664b85910b0a25b321dbc8056b3"
+                  },
+                  {
+                      "name":  "dby_ogl_freedreno_x64.dll",
+                      "bytes":  17726976,
+                      "sha256":  "1ee42a80d98d90b6abc5928c2ed5870eabac8991b295a204bf8c2fc36b30b875"
+                  },
+                  {
+                      "name":  "dby_ogl_freedreno_x86.dll",
+                      "bytes":  16794624,
+                      "sha256":  "b351f3794465f9dcf78121dad4f0e456a05eef6fe7d9486470a25d57c4c18833"
+                  },
+                  {
+                      "name":  "dby_ogl_x86.dll",
+                      "bytes":  6144,
+                      "sha256":  "2b221074a5c18cbf2071fc87797fcda3eddb5d6071806cd52341beeb99461fb9"
+                  },
+                  {
+                      "name":  "dby_ogl_zink.dll",
+                      "bytes":  15817216,
+                      "sha256":  "8233e8ef8223eb29fc6c42cbebe7b5dd80ccc4763b8fbacb0a0cc2ae1b795a5f"
+                  },
+                  {
+                      "name":  "dby_ogl_zink_x64.dll",
+                      "bytes":  17442304,
+                      "sha256":  "387c35123a9b0f1fbad9b2a20ddbb174242d64f64bc1e2b3c6b632a9981b8fd7"
+                  },
+                  {
+                      "name":  "dby_ogl_zink_x86.dll",
+                      "bytes":  16650752,
+                      "sha256":  "af63dafa851c4debee2624c09fbb1f546ba9de8c0d483d7bc1b629236a1ecaa3"
+                  },
+                  {
+                      "name":  "dbygpu.cat",
+                      "bytes":  11649,
+                      "sha256":  "b7f3b0f2aa4b8e8c9c439809bb025db05840653da5a786528941fca693d685fa"
+                  },
+                  {
+                      "name":  "dbygpu.inf",
+                      "bytes":  4240,
+                      "sha256":  "0ce28e7046f8d5085d8915ffc24003f4dde5a0b0eae1e549beaa3ea335c806b2"
+                  },
+                  {
+                      "name":  "dbygpu.sys",
+                      "bytes":  361360,
+                      "sha256":  "1f398c3413ff6c6f5f9e308698cdf3300ce0d130e0b4ee7eef142b3350449791"
+                  },
+                  {
+                      "name":  "freedreno_icd.aarch64.json",
+                      "bytes":  154,
+                      "sha256":  "076c51e58a789ecd1c8617949e26a92c48d9b6c2323ded9edd5d35daf60c21be"
+                  },
+                  {
+                      "name":  "freedreno_icd.x64.json",
+                      "bytes":  158,
+                      "sha256":  "ec5973e3bca12c9fa2a2f8fc0e7e12a3347129bc1108c50731b7818f94149945"
+                  },
+                  {
+                      "name":  "freedreno_icd.x86.json",
+                      "bytes":  158,
+                      "sha256":  "964486bc92e661c90a86866a34a3e36b462c2ecb8de977244c6ec061dbb6f022"
+                  },
+                  {
+                      "name":  "vulkan_freedreno.dll",
+                      "bytes":  12725760,
+                      "sha256":  "0d4c4ddb49054150f9a9461da93415afb1a5dfdebcc5fc722a201dcc314ad35f"
+                  },
+                  {
+                      "name":  "vulkan_freedreno_x64.dll",
+                      "bytes":  13667328,
+                      "sha256":  "cd3d4e957a0ea8f0a202a372cd26a1e635f5cd36ede24f4f37e9fa2e0d4c92c2"
+                  },
+                  {
+                      "name":  "vulkan_freedreno_x86.dll",
+                      "bytes":  13156864,
+                      "sha256":  "1f818dcb61d0e5e4eabe6532de5d811a02d93fad4adfc22c605a23866a4741f7"
+                  }
+              ]
+}

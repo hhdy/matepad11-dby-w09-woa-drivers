@@ -1,0 +1,45 @@
+; dbygpu_irq.inf - SM8250 Adreno 650 GSIV 332 Hardware IRQ Bridge (ACPI\DBYG0332)
+[Version]
+Signature   = "$Windows NT$"
+Class       = System
+ClassGuid   = {4d36e97d-e325-11ce-bfc1-08002be10318}
+Provider    = %Mfg%
+DriverVer   = 12/18/2026,1.0.0.1
+CatalogFile = dbygpu_irq.cat
+PnpLockdown = 1
+
+[DestinationDirs]
+DefaultDestDir = 13
+
+[SourceDisksNames]
+1 = %Disk%,,,""
+
+[SourceDisksFiles]
+dbygpu_irq.sys = 1
+
+[Manufacturer]
+%Mfg% = DbyGpuIrq.Models, NTarm64.10.0...19041
+
+[DbyGpuIrq.Models.NTarm64.10.0...19041]
+%DeviceName% = DbyGpuIrq_Inst, ACPI\DBYG0332
+
+[DbyGpuIrq_Inst]
+CopyFiles = DbyGpuIrq.Files
+
+[DbyGpuIrq.Files]
+dbygpu_irq.sys
+
+[DbyGpuIrq_Inst.Services]
+AddService = dbygpu_irq, 0x00000002, DbyGpuIrq_Service
+
+[DbyGpuIrq_Service]
+DisplayName   = %DeviceName%
+ServiceType   = 1
+StartType     = 3
+ErrorControl  = 1
+ServiceBinary = %13%\dbygpu_irq.sys
+
+[Strings]
+Mfg        = "dby-gpu"
+Disk       = "Huawei MatePad 11 Adreno 650 IRQ Bridge"
+DeviceName = "Huawei MatePad 11 Adreno 650 IRQ Bridge (GSIV 332)"

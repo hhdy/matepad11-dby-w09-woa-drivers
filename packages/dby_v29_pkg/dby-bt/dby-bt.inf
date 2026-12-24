@@ -7,7 +7,7 @@ Class       = System
 ClassGuid   = {4d36e97d-e325-11ce-bfc1-08002be10318}
 Provider    = %Mfg%
 CatalogFile = dby-bt.cat
-DriverVer   = 12/12/2026,1.0.0.7
+DriverVer   = 12/19/2026,1.0.0.8
 PnpLockdown = 1
 
 [DestinationDirs]

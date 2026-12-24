@@ -528,6 +528,9 @@ typedef struct _FDO_CTX {
     WDFWORKITEM cccdKickWork;
     KEVENT cccdKickRspEvt;
     volatile USHORT huaweiKbConn;
+    /* v1.0.0.8: Track peer BD_ADDR per LE conn handle so all-zero IRKs get unique per-device values */
+    USHORT peerConn[8];
+    UCHAR  peerAddr[8][6];
     volatile BOOLEAN injWaitRsp;
     volatile USHORT injConn;
     volatile LONG   injAclPending;
@@ -867,7 +870,11 @@ static VOID InspectRxPacket(PFDO_CTX c, UCHAR type, UCHAR *pkt, ULONG *plen)
         /* HCI Disconnection Complete (0x05): status, handle_lo, handle_hi, reason */
         if (*plen >= 6u && pkt[0] == 0x05u) {
             USHORT conn = (USHORT)((pkt[3] | (pkt[4] << 8)) & 0x0FFFu);
+            ULONG pi;
             ClearConnCccds(c, conn);
+            for (pi = 0u; pi < 8u; pi++) {
+                if (c->peerConn[pi] == conn) c->peerConn[pi] = 0u;
+            }
             if (conn == c->huaweiKbConn) {
                 c->huaweiKbConn = 0u;
                 c->injWaitRsp = FALSE;
@@ -888,6 +895,15 @@ static VOID InspectRxPacket(PFDO_CTX c, UCHAR type, UCHAR *pkt, ULONG *plen)
             USHORT conn = (USHORT)((pkt[4] | (pkt[5] << 8)) & 0x0FFFu);
             USHORT peerLo = (USHORT)(pkt[8] | (pkt[9] << 8));
             c->ntfLogged = 0u;
+            if (pkt[3] == 0x00u) {
+                ULONG pi, slot = 0u;
+                for (pi = 0u; pi < 8u; pi++) {
+                    if (c->peerConn[pi] == conn) { slot = pi; break; }
+                    if (c->peerConn[pi] == 0u) { slot = pi; }
+                }
+                c->peerConn[slot] = conn;
+                RtlCopyMemory(c->peerAddr[slot], pkt + 8, 6u);
+            }
             /* Huawei MatePad Keyboard OUI 28:54:71 (LE bytes pkt[13]=0x28, pkt[12]=0x54, pkt[11]=0x71) */
             if (pkt[3] == 0x00u && pkt[13] == 0x28u && pkt[12] == 0x54u && pkt[11] == 0x71u) {
                 c->huaweiKbConn = conn;
@@ -924,11 +940,30 @@ static VOID InspectRxPacket(PFDO_CTX c, UCHAR type, UCHAR *pkt, ULONG *plen)
                     if (att[k] != 0u) { allZero = FALSE; break; }
                 }
                 if (allZero) {
-                    static const UCHAR dummyIrk[16] = {
-                        0x12, 0xD1, 0x10, 0xA5, 0x70, 0x61, 0xEE, 0x3A,
-                        0xD6, 0x60, 0x4D, 0x50, 0x45, 0x4E, 0x43, 0x01
+                    /* v1.0.0.8: Derive unique per-peer-BD_ADDR IRK so Huawei Keyboard (28:54:71:75:4A:50)
+                     * and M-Pencil (70:61:EE:3A:D6:60) do NOT collide in Windows BthPort (SMP error 0x08). */
+                    UCHAR uniqIrk[16] = {
+                        0x12, 0xD1, 0x48, 0x57, 0xA5, 0x5A, 0x49, 0x52,
+                        0x4B, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00
                     };
-                    RtlCopyMemory(att + 1, dummyIrk, 16u);
+                    ULONG pi;
+                    BOOLEAN foundPeer = FALSE;
+                    for (pi = 0u; pi < 8u; pi++) {
+                        if (c->peerConn[pi] == conn) {
+                            RtlCopyMemory(uniqIrk + 10, c->peerAddr[pi], 6u);
+                            foundPeer = TRUE;
+                            break;
+                        }
+                    }
+                    if (!foundPeer) {
+                        uniqIrk[10] = (UCHAR)(conn & 0xFFu);
+                        uniqIrk[11] = (UCHAR)(conn >> 8);
+                        uniqIrk[12] = 0xAAu;
+                        uniqIrk[13] = 0x55u;
+                        uniqIrk[14] = 0x4Du;
+                        uniqIrk[15] = 0x50u;
+                    }
+                    RtlCopyMemory(att + 1, uniqIrk, 16u);
                     info = 0xBEEFu;
                 }
             }

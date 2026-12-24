@@ -33,14 +33,6 @@
 
 #define TOPAZGPU_NR_WAIT_SCANOUT_IDLE_V2    0x1007
 #define TOPAZGPU_NR_PANEL_SCALING           0x1008
-/* 0x055A: app hands its presentable allocation to the compositor (set the 1.2 composed-handoff
- * baseline).  Sent by the UMD after pfnPresentCb succeeded, non-DWM processes only. */
-#define TOPAZGPU_NR_MARK_REDIRECTED         0x1009
-
-struct topazgpu_mark_redirected {
-    unsigned int handle;      /* WDDM allocation handle (hKMAllocation) */
-    unsigned int reserved;
-};
 
 #define TOPAZGPU_PANEL_SCALING_GET          0u
 #define TOPAZGPU_PANEL_SCALING_SET          1u

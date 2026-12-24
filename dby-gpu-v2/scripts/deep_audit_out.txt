@@ -1,0 +1,103 @@
+﻿=== 1. REF vs DBY DDI / IOCTL / ENUM CHECKS ===
+--- Missing D3DDDIFMT_* (4 / 5) ---
+  D3DDDIFMT_A8B8G8R8
+  D3DDDIFMT_UNKNOWN
+  D3DDDIFMT_X8B8G8R8
+  D3DDDIFMT_X8R8G8B8
+--- Missing DXGK_MULTIPLANE_OVERLAY_* (2 / 5) ---
+  DXGK_MULTIPLANE_OVERLAY_BLEND
+  DXGK_MULTIPLANE_OVERLAY_FLAGS
+--- Missing DRM_MSM_* (2 / 15) ---
+  DRM_MSM_HANGCHECK_DEFAULT_PERIOD
+  DRM_MSM_HANGCHECK_PROGRESS_RETRIES
+--- Missing DP_LINK_* (21 / 21) ---
+  DP_LINK_ACTIVE_HOR_VER
+  DP_LINK_CONFIGURATION_CTRL
+  DP_LINK_HSYNC_VSYNC_WIDTH
+  DP_LINK_LANE_MAPPING
+  DP_LINK_MAINLINK_CTRL
+  DP_LINK_MAINLINK_LEVELS
+  DP_LINK_MAINLINK_READY
+  DP_LINK_MISC1_MISC0
+  DP_LINK_RATE_HBR
+  DP_LINK_RATE_HBR2
+  DP_LINK_RATE_HBR3
+  DP_LINK_RATE_RBR
+  DP_LINK_SCRAMBLING_DISABLE
+  DP_LINK_SOFTWARE_MVID
+  DP_LINK_SOFTWARE_NVID
+  DP_LINK_START_HOR_VER_SYNC
+  DP_LINK_STATE_CTRL
+  DP_LINK_TOTAL_HOR_VER
+  DP_LINK_TU
+  DP_LINK_VALID_BOUNDARY
+  DP_LINK_VALID_BOUNDARY_2
+--- Missing DP_TRAINING_* (5 / 5) ---
+  DP_TRAINING_PATTERN_1
+  DP_TRAINING_PATTERN_2
+  DP_TRAINING_PATTERN_3
+  DP_TRAINING_PATTERN_4
+  DP_TRAINING_PATTERN_DISABLE
+--- Missing DP_AUX_* (32 / 32) ---
+  DP_AUX_CTRL
+  DP_AUX_CTRL_ENABLE
+  DP_AUX_CTRL_RESET
+  DP_AUX_DATA
+  DP_AUX_DATA_INDEX_OFFSET
+  DP_AUX_DATA_INDEX_WRITE
+  DP_AUX_DATA_MASK
+  DP_AUX_DATA_OFFSET
+  DP_AUX_DATA_READ
+  DP_AUX_DATA_WRITE
+  DP_AUX_HPD_CTRL
+  DP_AUX_HPD_EVENT_TIME_0
+  DP_AUX_HPD_EVENT_TIME_1
+  DP_AUX_HPD_INT_ACK
+  DP_AUX_HPD_INT_MASK
+  DP_AUX_HPD_INT_STATUS
+  DP_AUX_HPD_REFTIMER
+  DP_AUX_I2C_MOT
+  DP_AUX_I2C_READ
+  DP_AUX_I2C_WRITE
+  DP_AUX_LIMITS
+  DP_AUX_NATIVE_READ
+  DP_AUX_NATIVE_WRITE
+  DP_AUX_PHY_INT_CLEAR
+  DP_AUX_PHY_INT_STATUS
+  DP_AUX_STATUS
+  DP_AUX_TIMEOUT_COUNT
+  DP_AUX_TRANS_CTRL
+  DP_AUX_TRANS_CTRL_GO
+  DP_AUX_TRANS_CTRL_I2C
+  DP_AUX_TRANS_CTRL_NO_ADDR
+  DP_AUX_TRANS_CTRL_NO_STOP
+
+=== 2. DBY STUBS / EOPNOTSUPP / NOT_IMPLEMENTED / TODO ===
+
+=== 3. REF KEY FEATURE FUNCTIONS ===
+FILE disp.c (176 funcs): AddSourceModes, AddTargetModes, CopyRowRgbaToBgra, CopyRowRgbaWithLut, CopyRowWithLut, DispAcknowledgePanelFlip, DispAddTopologyPath, DispAllocDestroyed, DispApplyDbv, DispApplyGammaRamp, DispArmPrimary, DispBlitCloneDualDirty, DispBlitCloneSlice, DispBlitScaledAspect, DispBrightnessDeref, DispBrightnessRef, DispBrightThread, DispCheckMultiPlaneOverlaySupport3, DispCloneWorkerThread, DispCommitMpoSnapshotPassive, DispCommitVidPn, DispComputeAspectRect, DispComputeDirectScanoutPa, DispComputePanelRect, DispConsoleDisplayCb, DispCpuStageEnsure, DispCpuStageFree, DispCreateAndPinSourceMode, DispCreateAndPinTargetMode, DispDpEnsureCloneBack, DispDpEnsureStaging, DispDpFreeCloneBack, DispDpFreeStaging, DispDpMakeMdpIo, DispDpPipelineDisable, DispDpPipelineEnable, DispDpQuiescePipelineBeforeClockGate, DispDpRecordCommittedFlip, DispDpResetCloneSwapState, DispDpScanoutLocked
+   ... +136 more: DispDpScanoutWork, DispDpWaitCloneFlipLatch, DispDsiResetCmdFifo, DispDsiSendBroadcastHsDcs, DispEnterLowPower, DispEnumCofuncModality, DispExitLowPower, DispFlipToCpuStageLocked, DispGetBacklightReduction, DispGetBrightness, DispGetBrightnessCaps, DispGetMultiPlaneOverlayCaps, DispGetPanelStretchFill, DispGetPossibleBrightness, DispGetPostCompositionCaps, DispGetPostInfo, DispGetScanLine, DispHwSetDbv, DispHwSetRefreshHz, DispI2cHub2ReadReg, DispI2cHub2WriteReg, DispI2cHub2Xfer, DispInspectVidPnTopology, DispInvalidateQseed, DispIsBoScanningWithFlipInFlight, DispIsLowPower, DispIsOwnerAsidScanning, DispIsSampledBlack, DispIsTarget0CloneMode, DispIsTarget0ScaledMode, DispKickScanout, DispLoadPanelStretchReg, DispLoadScaleSrcRow, DispLockDpFlipPassive, DispLogMpoState, DispLogQseedReconfig, DispMdpIoRd32, DispMdpIoUdelay, DispMdpIoWr32, DispMdssCbTlbiAllLocked
+   ... +96 more: DispMdssEnsureBoIova, DispMdssFreePageTables, DispMdssMapMdl, DispMdssSmmuStage1Active, DispMdssUnmapIova, DispMpoApplyResetLocked, DispMpoCommitPlanLocked, DispMpoMakeHwIo, DispMpoMmioRd32, DispMpoMmioWr32, DispMpoNeedsSinglePlaneReconfig, DispMpoPopulatePlaneIn, DispMpoRecordLayerCommit, DispMpoResetPlanLocked, DispMpoResolveAllocIova, DispMpoRestoreSinglePlaneLocked, DispMpoSnapshotLayers, DispMpoSyncTouchedLayers, DispNeedsContiguousScanout, DispNeedsWcScanout, DispNoteConsumer, DispNoteTarget, DispNotifyDpHotplug, DispPanelScanoutLocked, DispPanelStateReqCb, DispPreparePanelPlanes, DispPresentRects, DispPublishPanelState, DispQueryChildRelations, DispQueryChildStatus, DispQueryDeviceDescriptor, DispQueryInterface, DispQuiescePipesForSmmuSwap, DispReadTop0UdrStatus, DispRecommendFunctionalVidPn, DispRecommendMonitorModes, DispRecommendVidPnTopology, DispRecordCommittedFlip, DispRemapScaledMpoPlaneToPanel, DispRestoreDbv
+FILE disp_mpo.c (29 funcs): a740_mpo_build_single_plane_plan, a740_mpo_commit_plan, a740_mpo_compute_write_flush_mask, a740_mpo_fit_primary, a740_mpo_fit_primary_ex, a740_mpo_invalidate_hw, a740_mpo_is_supported_colorspace, a740_mpo_is_supported_format, a740_mpo_is_yuv_format, a740_mpo_map_to_panel, a740_mpo_map_to_panel_ex, a740_mpo_plan_frame, mpo_ctl_stage_pipe, mpo_fill_hw_pipe, mpo_format_has_alpha, mpo_format_unpack, mpo_pe_equal, mpo_pipe_addr_equal, mpo_pipe_geometry_equal, mpo_plans_mixer_routing_equal, mpo_program_rgb_lut, mpo_program_sspp_full, mpo_qseed_axis, mpo_rgb_upscale, mpo_scaler_equal, mpo_set_rgb_upscale, mpo_wr32, mpo_write_csc10, mpo_zero_mem
+FILE disp_rotate.h (0 funcs): 
+FILE disp_flip_sync.h (0 funcs): 
+FILE dp.c (47 funcs): a740_dp_altmode_pack, a740_dp_altmode_unpack, a740_dp_audio_acr_ctrl_reg, a740_dp_audio_safe_to_exit_level, a740_dp_build_audio_infoframe, a740_dp_build_supported_modes, a740_dp_calc_audio_acr, a740_dp_check_cr_done, a740_dp_check_eq_done, a740_dp_compute_mvid_nvid, a740_dp_pack_aux_header, a740_dp_pack_sdp_header, a740_dp_parse_dpcd_caps, a740_dp_parse_edid_audio, a740_dp_parse_edid_preferred, a740_dp_select_link_config, a740_dp_timing_fits_hw, dp_append_mode_unique, dp_link_rate_khz, dp_parse_dtd_18, DpAltModeCallback, DpAudioConfigure, DpConfigureFsa4480, DpDetectUsbDeviceAttached, DpEnsurePs5169Init, DpEnsureQmpGccClocks, DpGeniI2cReadReg, DpGeniI2cWriteReg, DpGetEdid, DpGetPreferredTiming, DpGetSupportedTimings, DpInitAndProbe, DpIsConnected, DpKernelEnsureQup1Se0, DpKernelI2cRead, DpKernelI2cWrite, DpKernelIoClose, DpKernelIoOpen, DpKernelRd32, DpKernelUdelay
+   ... +7 more: DpKernelWr32, DpProcessAltModeEvent, DpStartVideoStream, DpStop, DpStopVideoStream, DpVerifyDispCcClocksLive, DpWorkerThread
+FILE dp_hw_core.c (68 funcs): a740_dispcc_disable_dp_clks, a740_dispcc_enable_aux_clk, a740_dispcc_enable_link_clks, a740_dispcc_enable_pixel0_clk, a740_dispcc_mdss_ready, a740_dp_aux_deinit_hw, a740_dp_aux_init_hw, a740_dp_aux_xfer, a740_dp_calc_msa_mvid_nvid, a740_dp_calc_pixel_mnd, a740_dp_calc_tu_parameters, a740_dp_ctrl_on_stream, a740_dp_ctrl_phy_reset, a740_dp_ctrl_reset, a740_dp_ctrl_teardown, a740_dp_ctrl_train_link, a740_dp_dpcd_read, a740_dp_dpcd_write, a740_dp_edid_read, a740_dp_link_adjust_levels, a740_dp_rate_code_to_khz, a740_dp_rational_best_approx, a740_dp_vco_div_clk_khz, a740_dpu9_dp_disable, a740_dpu9_dp_flip, a740_dpu9_dp_flip_dual, a740_dpu9_dp_flip_ex, a740_dpu9_dp_setup_pipeline, a740_ps5169_configure, a740_qmp_combo_configure_dp_mode, a740_qmp_dp_aux_calibrate, a740_qmp_dp_com_init, a740_qmp_dp_power_off, a740_qmp_v4_configure_dp_tx, a740_qmp_v4_dp_aux_init, a740_qmp_v6_dp_power_on, dispcc_cbcr_disable, dispcc_cbcr_disable_wait, dispcc_cbcr_enable, dispcc_rcg_update
+   ... +28 more: dp_abs_i64, dp_ahb_rd, dp_ahb_wr, dp_aux_clear_hw_intrs, dp_aux_rd, dp_aux_reset_hw, dp_aux_wr, dp_ctrl_mainlink_disable, dp_ctrl_mainlink_enable, dp_ctrl_set_pattern_state_bit, dp_ctrl_train_cr, dp_ctrl_train_eq, dp_ctrl_update_vx_px, dp_edid_read_block, dp_link_rd, dp_link_wr, dp_p0_rd, dp_p0_wr, dp_zero_mem, dpu9_dp_setup_lm, dpu9_dp_setup_sspp, hw_poll_mask, hw_rd32, hw_udelay, hw_wr32, qmp_write_tbl, tu_param_compare, tu_valid_boundary_calc
+FILE hw.c (154 funcs): AsFreeTables, AsMapRangeLocked, AsMapRangeLockedEx, AsMapRepeatPageLockedEx, AsUnmapRangeLocked, AsVaDestroyLocked, AsVaFreeLocked, AsVaInitLocked, AsVaReserveLocked, BootPowerAndGmuLocked, Cb0TlbInvalidateAsid, CmdDbLookupArc, CmdDbLookupBcm, ConfigLucidPll, CxAxiGateOpen, DisableCb0Locked, EnableBranch, FindArcIdx, FreeContig36Cached, GxAxiGateOpen, HaltCpLocked, HfiSendWait, HwAccountBusyCycles, HwAccountBusyCyclesLocked, HwAddPidBusyLocked, HwAnyOtherRingPendingDirql, HwArmFenceIrq, HwArmFenceIrqDirql, HwArmFenceIrqSyncCb, HwAsAddRef, HwAsFlushTlb, HwAsidFree, HwAsidLastFence, HwAsLastFence, HwAsLastRingFence, HwAsMapMdl, HwAsMapMdlSubrange, HwAsMapMdlSubrangeNoFlush, HwAsMapNull, HwAsMapNullNoFlush
+   ... +114 more: HwAsRelease, HwAsUnmap, HwAsUnmapNoFlush, HwAsVaFree, HwAsVaReserve, HwBindInterruptLock, HwCompletedFence, HwCompletedFenceWithMemptrs, HwDcvsApplyWakeBoostLocked, HwDcvsOnSubmitFast, HwDcvsResetStateLocked, HwDcvsSendVoteLocked, HwDcvsThread, HwDcvsThreadStart, HwDcvsThreadStop, HwDcvsTickLocked, HwDebitPidBusyUs, HwDpc, HwDumpFaultStateLocked, HwFaultCount, HwFencedWriteDirql, HwFreqToOppIdx, HwGetLastFaultInfo, HwGicWaitRwpDirql, HwHaltForCleanup, HwHealGicSpiDirql, HwIfpcEnabled, HwInit, HwIrqCount, HwIsFenceDone, HwIsFenceDonePublic, HwIsr, HwKeepaliveRefUpdate, HwKeepaliveSyncCb, HwKeepaliveVote, HwKickStuckIdlePreempt, HwKickYieldSyncCb, HwLastSubmittedFence, HwLastSubmittedFenceForPid, HwLlcActivateLocked
+   ... +74 more: HwNextCtxSeqno, HwPickNextRingDirql, HwPreemptIrqDirql, HwPreemptKeepaliveDirql, HwPreemptReconcileDirql, HwPreemptTriggerDirql, HwPreemptTriggerSyncCb, HwPreemptTryClearStuckStopDirql, HwPrrHwActive, HwPrrSupported, HwQueueTag, HwReadGicSpiDetail, HwReadGicSpiState, HwReadTsens, HwReady, HwRecordFenceSubmit, HwRecover, HwRefundPidBusyUs, HwRestoreBaseIrqMaskSyncCb, HwRingLastSubmittedFence, HwSetPowerFState, HwSplitPagetables, HwStart, HwStartLocked, HwStop, HwStopLocked, HwStopLockedEx, HwStopSyncNoopCb, HwSubmit, HwSubmitFlushSyncCb, HwSubmitPrio, HwSubmitPrioEx, HwSuspendCount, HwTakePidBusyUs, HwTriggerPreempt, HwUpdateGpuThermalLocked, HwWaitFence, HwWaitFenceEx, HwWakeFenceWaiters, HwWedged
+FILE a740_sched.c (44 funcs): a740_vm_find_free_slot, A740AsidFree, A740AsidPoolInit, A740BcmComputeVote, A740BcmTcsCmd, A740BuildArm64Pte, A740BuildDdrBwEntry, A740BuildPreemptPostamble, A740BuildSm8550AcdPayload, A740BuildSplitSmmuTcr, A740DcvsComputeWaitMs, A740DcvsShouldWakeBoost, A740DcvsWakeBoostMinHz, A740DpuValidateMpoPlane, A740EmitSetPseudoReg, A740EmitSmmuTableUpdate, A740GicPickHealRouter, A740GpuThermalReset, A740GpuThermalStep, A740HangcheckShouldExtend, A740IfpcFStateToOpp, A740MapHashBucket, A740Pm4Parity, A740Pm4Type7, A740PreemptCanSwitchCurRing, A740PreemptIsBvYieldHazard, A740PreemptIsHwAlreadyOnNextRing, A740PreemptRecordInit, A740PreemptSmmuInfoInit, A740PtWalk3Level, A740SchedBeginPreempt, A740SchedClampPrio, A740SchedCompletePreempt, A740SchedFaultPreempt, A740SchedInit, A740SchedMarkPending, A740SchedOnComplete, A740SchedOnSubmit, A740SchedPickNextRing, A740VmFlushTlb
+   ... +4 more: A740VmInit, A740VmMapRange, A740VmResolveVa, A740VmUnmapRange
+FILE a740_llcc.h (0 funcs): 
+FILE ddi.c (105 funcs): AdvanceAbortedFence, AdvanceFenceRoutine, AllocMapAperture, AllocRelease, AllocUnmapAperture, AllocUnmapPt, CompleteFence, CompleteFenceEx, DetectCriticalProcess, DriverEntry, FenceDone, GartMap, GartUnmap, GartUnmapVa, NotifyRoutine, PreemptFence, QueryAdapterInfoInner, TgAddDevice, TgBuildPagingBuffer, TgCalibrateGpuClock, TgCancelCommand, TgCheckMultiPlaneOverlaySupport3, TgCloseAllocation, TgCollectDbgInfo, TgCollectDiagnosticInfo, TgCommitVidPn, TgControlDiagnosticReporting, TgControlInterrupt, TgControlInterrupt2, TgControlInterrupt3, TgControlModeBehavior, TgCreateAllocation, TgCreateContext, TgCreateDevice, TgCreateProcess, TgDescribeAllocation, TgDestroyAllocation, TgDestroyContext, TgDestroyDevice, TgDestroyProcess
+   ... +65 more: TgDispatchIoRequest, TgDisplayDetectControl, TgDpcRoutine, TgEnsureOpenGlDriver, TgEnumVidPnCofuncModality, TgEscape, TgGetMultiPlaneOverlayCaps, TgGetNodeMetadata, TgGetPostCompositionCaps, TgGetScanLine, TgGetStandardAllocationDriverData, TgInterruptRoutine, TgIsSupportedVidPn, TgMigrateLegacyUmdRegistry, TgOpenAllocation, TgPatch, TgPowerRuntimeControlRequest, TgPowerRuntimeSetDeviceHandle, TgPreemptCommand, TgPresent, TgQueryAdapterInfo, TgQueryChildRelations, TgQueryChildStatus, TgQueryConnectionChange, TgQueryCurrentFence, TgQueryDeviceDescriptor, TgQueryDiagnosticTypesSupport, TgQueryEngineStatus, TgQueryInterface, TgQueryVidPnHWCapability, TgRecommendFunctionalVidPn, TgRecommendMonitorModes, TgRecommendVidPnTopology, TgRemoveDevice, TgRender, TgResetDevice, TgResetEngine, TgResetFromTimeout, TgRestartFromTimeout, TgSetPalette
+   ... +25 more: TgSetPointerPosition, TgSetPointerShape, TgSetPowerComponentFState, TgSetPowerState, TgSetRegValue, TgSetRootPageTable, TgSetStablePowerState, TgSetVidPnSourceAddress, TgSetVidPnSourceAddressWithMultiPlaneOverlay3, TgSetVidPnSourceVisibility, TgSetVirtualMachineData, TgStartDevice, TgStopCapture, TgStopDevice, TgStopDeviceAndReleasePostDisplayOwnership, TgSubmitCommand, TgSubmitCommandVirtual, TgSystemDisplayEnable, TgSystemDisplayWrite, TgUnload, TgUpdateActiveVidPnPresentPath, TgUpdateMonitorLinkInfo, TgValidateSubmitCommand, TgWideContainsAsciiI, WstrEndsWithI
+FILE msm.c (89 funcs): BoAccountAddLocked, BoAccountSubLocked, BoCanEvictLocked, BoDetachAllVmasLocked, BoDetachAsVmaLocked, BoDetachMapsLocked, BoEnsureResidentLocked, BoEnsureVmaLocked, BoFreeEvictBacking, BoFreeLocked, BoFreeLockedEx, BoMaxInFlightFenceLocked, BoPageIsNonZero, BoPendingRelease, BoRemoveFromPurgeLruLocked, BoTrackAsid, BoUnmapDetachedMaps, BoUnmapDetachedVmas, BoUpdateSharedListLocked, BoWaitEvictNotBusyLocked, BoWaitInFlightLocked, ComputeWaitMs, GemInfo, GemNew, GetParam, Mmap, MsmBoLastFenceFast, MsmBoRelease, MsmBoVidMmCommitPages, MsmBoVidMmEvictPages, MsmCleanup, MsmConsumerBusyLocked, MsmDmaBufCallback, MsmDmaBufCleanup, MsmDmaBufInit, MsmDwmComposeWakeDpcRoutine, MsmEndScanoutWait, MsmEnsureStarted, MsmEscape, MsmGetMemoryStats
+   ... +49 more: MsmHasScanoutHint, MsmInit, MsmLogBoSummaryLocked, MsmMarkRedirected, MsmNotifyCompositorFlip, MsmNotifyConsumerProgress, MsmNotifyScanout, MsmNotifyShrinkWake, MsmPresentFence, MsmReadIovaDwords, MsmReadPresentFence, MsmReleaseOwner, MsmRemapAllBos, MsmResetLastOwner, MsmScanoutDpc, MsmScanoutWake, MsmSetScanoutHint, MsmShrinkerStart, MsmShrinkerStop, MsmShrinkerThread, MsmSleepUs, MsmStartCompose, MsmStrLen, MsmTryPresentReady, MsmWaitDwmComposeIdle, MsmWaitScanoutChange, MsmWakeScanoutWaiters, MsmWantWcForVidMm, Munmap, NtStatusToErrno, OwnAdd, OwnDel, OwnerIsCritical, OwnHasAnyProcessLocked, OwnHasLocked, OwnProcessStillHoldsLocked, Submit, SubmitCheckFence, SubmitCollectDepsLocked, SubmitLock
+   ... +9 more: SubmitSlabRelease, SubmitWaitInputs, SyncobjCheckPointLocked, SyncobjHandleIoctl, SyncobjRetireLocked, SyncobjSignalPointLocked, SyncobjTimeoutMs, SyncobjWaitArray, VmBind
+FILE msm_present.h (0 funcs): 
+FILE msm_validate.h (0 funcs): 
+FILE adreno740_dmabuf.h (0 funcs): 
+FILE smc_arm64.S (0 funcs): 

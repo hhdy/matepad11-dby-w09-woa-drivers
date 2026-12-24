@@ -154,6 +154,9 @@ typedef struct _VENUS_DMA_BUF {
     BOOLEAN registered;
     BOOLEAN smmuMapped;
     BOOLEAN external;
+    BOOLEAN dmaBufPinned;
+    ULONG   gemHandle;
+    PVOID   dmaBufCookie;
 } VENUS_DMA_BUF;
 
 typedef struct _VENUS_FBD_ENTRY {
@@ -176,6 +179,8 @@ typedef struct _VENUS_BUFREQ_CACHE {
 typedef struct _VENUS_SESSION {
     BOOLEAN         active;
     ULONG           sessionId;
+    PEPROCESS       ownerProcess;
+    PFILE_OBJECT    ownerFileObject;
     ULONG           codec;
     ULONG           hfiCodec;
     ULONG           width;
@@ -330,10 +335,71 @@ static BOOLEAN VenusAllocDma(ULONG size, ULONG bufType, VENUS_DMA_BUF *out)
     return VenusAllocDmaEx(size, bufType, FALSE, out);
 }
 
+static PCALLBACK_OBJECT g_kmdDmaBufCb = NULL;
+
+static PCALLBACK_OBJECT VenusGetDmaBufCallback(VOID)
+{
+    UNICODE_STRING name;
+    OBJECT_ATTRIBUTES oa;
+
+    if (g_kmdDmaBufCb != NULL) {
+        return g_kmdDmaBufCb;
+    }
+    RtlInitUnicodeString(&name, A740_DMABUF_CALLBACK_NAME);
+    InitializeObjectAttributes(&oa, &name, OBJ_CASE_INSENSITIVE | OBJ_KERNEL_HANDLE, NULL, NULL);
+    /* Create = FALSE: only open callback created by dbygpu.sys */
+    if (!NT_SUCCESS(ExCreateCallback(&g_kmdDmaBufCb, &oa, FALSE, TRUE))) {
+        g_kmdDmaBufCb = NULL;
+    }
+    return g_kmdDmaBufCb;
+}
+
+static NTSTATUS VenusDmaBufPin(ULONG gemHandle, PEPROCESS owner, A740_DMABUF_REQ *outReq)
+{
+    PCALLBACK_OBJECT cb = VenusGetDmaBufCallback();
+    if (cb == NULL) {
+        return STATUS_DEVICE_NOT_READY;
+    }
+    RtlZeroMemory(outReq, sizeof(*outReq));
+    outReq->Magic        = A740_DMABUF_MAGIC;
+    outReq->Version      = A740_DMABUF_VERSION;
+    outReq->Op           = A740_DMABUF_OP_PIN;
+    outReq->GemHandle    = gemHandle;
+    outReq->OwnerProcess = owner;
+    outReq->OutStatus    = (int)STATUS_NOT_SUPPORTED;
+    ExNotifyCallback(cb, outReq, NULL);
+    return (NTSTATUS)outReq->OutStatus;
+}
+
+static VOID VenusDmaBufUnpin(ULONG gemHandle, PVOID cookie)
+{
+    PCALLBACK_OBJECT cb = VenusGetDmaBufCallback();
+    A740_DMABUF_REQ req;
+
+    if (cb == NULL || gemHandle == 0u) {
+        return;
+    }
+    RtlZeroMemory(&req, sizeof(req));
+    req.Magic     = A740_DMABUF_MAGIC;
+    req.Version   = A740_DMABUF_VERSION;
+    req.Op        = A740_DMABUF_OP_UNPIN;
+    req.GemHandle = gemHandle;
+    req.Cookie    = cookie;
+    ExNotifyCallback(cb, &req, NULL);
+}
+
 static VOID VenusFreeDma(VENUS_DMA_BUF *b)
 {
+    if (b->dmaBufPinned) {
+        if (b->smmuMapped && b->pa != 0) {
+            VenusSmmuUnmapIova((ULONG)b->pa, b->size);
+        }
+        VenusDmaBufUnpin(b->gemHandle, b->dmaBufCookie);
+        RtlZeroMemory(b, sizeof(*b));
+        return;
+    }
     if (b->external) {
-        if (b->smmuMapped) {
+        if (b->smmuMapped && b->pa != 0) {
             VenusSmmuUnmapIova((ULONG)b->pa, b->size);
         }
         if (b->mdl != NULL) {
@@ -1021,7 +1087,9 @@ static BOOLEAN VenusReconfigOutput(VENUS_SESSION *s)
     return VenusFinishReconfigContinue(s);
 }
 
-static NTSTATUS VenusOpenSession(const WIN_IRIS_OPEN_REQ *req, WIN_IRIS_OPEN_RESP *resp)
+static NTSTATUS VenusOpenSession(PFILE_OBJECT fileObject,
+                                 const WIN_IRIS_OPEN_REQ *req,
+                                 WIN_IRIS_OPEN_RESP *resp)
 {
     VENUS_SESSION *s = NULL;
     HFI_SESSION_INIT_PKT initPkt;
@@ -1055,6 +1123,8 @@ static NTSTATUS VenusOpenSession(const WIN_IRIS_OPEN_REQ *req, WIN_IRIS_OPEN_RES
     RtlZeroMemory(s, sizeof(*s));
     s->active = TRUE;
     s->sessionId = 0x56450000u | (g_nextSeq++ & 0xFFFFu);
+    s->ownerProcess = PsGetCurrentProcess();
+    s->ownerFileObject = fileObject;
     s->codec = req->codec;
     s->hfiCodec = hfiCodec;
     s->width = w;
@@ -1063,8 +1133,8 @@ static NTSTATUS VenusOpenSession(const WIN_IRIS_OPEN_REQ *req, WIN_IRIS_OPEN_RES
     s->zcMode = ((req->flags & WIN_IRIS_OPEN_FLAG_EXTERNAL_OUT_BUFS) != 0) && VenusSmmuIsStage1();
     VenusCalcNv12Layout(w, h, &s->yStride, &s->yScanlines, &s->outBufSize);
 
-    VLog("[dec] OPEN_SESSION sid=0x%08X codec=%u(0x%X) %ux%u flags=0x%X\r\n",
-         s->sessionId, s->codec, s->hfiCodec, w, h, req->flags);
+    VLog("[dec] OPEN_SESSION sid=0x%08X codec=%u(0x%X) %ux%u flags=0x%X fo=%p\r\n",
+         s->sessionId, s->codec, s->hfiCodec, w, h, req->flags, fileObject);
 
     /* Enable firmware debug log queue (HFI_PROPERTY_SYS_DEBUG_CONFIG = 1, ERROR|FATAL, QUEUE) */
     {
@@ -1577,6 +1647,117 @@ fail_attach:
     return STATUS_SUCCESS;
 }
 
+static NTSTATUS VenusAttachGpuBufsGem(const WIN_IRIS_ATTACH_BUFS_REQ *req, WIN_IRIS_ATTACH_BUFS_RESP *resp)
+{
+    VENUS_SESSION *s;
+    ULONG cnt, i;
+
+    RtlZeroMemory(resp, sizeof(*resp));
+    if (!VenusSmmuIsStage1()) {
+        resp->status = -19; /* -ENODEV */
+        return STATUS_SUCCESS;
+    }
+
+    s = VenusFindSession(req->session_handle);
+    if (s == NULL || !s->zcMode) {
+        resp->status = -22; /* -EINVAL */
+        return STATUS_SUCCESS;
+    }
+
+    cnt = req->buf_count;
+    if (cnt < 2u || cnt > IRIS_ZC_MAX_BUFS) {
+        resp->status = -22;
+        return STATUS_SUCCESS;
+    }
+
+    for (i = 0; i < cnt; i++) {
+        ULONG handle = req->gem_handles[i];
+        ULONG sz = req->buf_sizes[i];
+        if (handle == 0u || sz < s->outBufSize ||
+            (sz & (PAGE_SIZE - 1u)) != 0u || sz > 0x04000000u) {
+            VLog("[dec] ZC_ATTACH_GEM invalid slot[%u] handle=%u sz=%u need=%u\r\n",
+                 i, handle, sz, s->outBufSize);
+            resp->status = -22;
+            return STATUS_SUCCESS;
+        }
+    }
+
+    /* Detach any previous output buffers before mapping the new ring */
+    for (i = 0; i < s->outBufCount; i++) {
+        VenusFreeDma(&s->outBufs[i]);
+    }
+    s->outBufCount = 0;
+    s->readyHead = 0;
+    s->readyTail = 0;
+    s->readyCount = 0;
+
+    for (i = 0; i < cnt; i++) {
+        ULONG handle = req->gem_handles[i];
+        ULONG sz = req->buf_sizes[i];
+        A740_DMABUF_REQ pinReq;
+        NTSTATUS st;
+        ULONG iova = 0;
+
+        st = VenusDmaBufPin(handle, PsGetCurrentProcess(), &pinReq);
+        if (!NT_SUCCESS(st) || pinReq.OutMdl == NULL || pinReq.OutSize < (ULONGLONG)sz) {
+            VLog("[dec] ZC_ATTACH_GEM pin failed slot[%u] handle=%u st=0x%08X mdl=%p outSz=%llu\r\n",
+                 i, handle, (ULONG)st, pinReq.OutMdl, pinReq.OutSize);
+            if (NT_SUCCESS(st)) {
+                VenusDmaBufUnpin(handle, pinReq.Cookie);
+            }
+            goto fail_attach_gem;
+        }
+
+        if (!VenusSmmuMapMdl((PMDL)pinReq.OutMdl, sz, &iova)) {
+            VLog("[dec] ZC_ATTACH_GEM SMMU map failed slot[%u] handle=%u sz=%u\r\n", i, handle, sz);
+            VenusDmaBufUnpin(handle, pinReq.Cookie);
+            goto fail_attach_gem;
+        }
+
+        RtlZeroMemory(&s->outBufs[i], sizeof(VENUS_DMA_BUF));
+        s->outBufs[i].va = NULL;
+        s->outBufs[i].pa = (ULONG64)iova;
+        s->outBufs[i].mdl = NULL; /* PMDL owned by KMD A740_BO */
+        s->outBufs[i].size = sz;
+        s->outBufs[i].bufType = HFI_BUFFER_OUTPUT2;
+        s->outBufs[i].cached = ((pinReq.OutFlags & A740_DMABUF_FLAG_CACHED) != 0u);
+        s->outBufs[i].queued = FALSE;
+        s->outBufs[i].registered = FALSE;
+        s->outBufs[i].smmuMapped = TRUE;
+        s->outBufs[i].external = TRUE;
+        s->outBufs[i].dmaBufPinned = TRUE;
+        s->outBufs[i].gemHandle = handle;
+        s->outBufs[i].dmaBufCookie = pinReq.Cookie;
+        s->outBufCount++;
+    }
+
+    s->zcNeedBufs = FALSE;
+    if (s->reconfPending || !s->zcContinued) {
+        if (!VenusFinishReconfigContinue(s)) {
+            goto fail_attach_gem;
+        }
+    } else {
+        VenusQueueAllFreeOutBufs(s);
+    }
+
+    resp->status = 0;
+    resp->attached_count = s->outBufCount;
+    resp->output_stride = s->yStride;
+    resp->output_height = s->yScanlines;
+    VLog("[dec] ZC_ATTACH_GEM OK sid=0x%08X cnt=%u x %u pa0=0x%08X stride=%u scan=%u\r\n",
+         s->sessionId, s->outBufCount, s->outBufs[0].size, (ULONG)s->outBufs[0].pa,
+         s->yStride, s->yScanlines);
+    return STATUS_SUCCESS;
+
+fail_attach_gem:
+    for (i = 0; i < s->outBufCount; i++) {
+        VenusFreeDma(&s->outBufs[i]);
+    }
+    s->outBufCount = 0;
+    resp->status = -12; /* -ENOMEM */
+    return STATUS_SUCCESS;
+}
+
 static NTSTATUS VenusDecodeZc(PVOID sysBuf, ULONG inLen, ULONG outLen, ULONG *infoBytes)
 {
     WIN_IRIS_DECODE_ZC_REQ req;
@@ -1762,10 +1943,32 @@ VOID VenusDecCleanupAll(VOID)
             (VOID)VenusCloseSession(g_sessions[i].sessionId);
         }
     }
+    if (g_kmdDmaBufCb != NULL) {
+        ObDereferenceObject(g_kmdDmaBufCb);
+        g_kmdDmaBufCb = NULL;
+    }
     KeReleaseMutex(&g_decLock, FALSE);
 }
 
-NTSTATUS VenusDecHandleIoctl(ULONG code, PVOID sysBuf, ULONG inLen, ULONG outLen, ULONG *infoBytes)
+VOID VenusDecCleanupFileObject(PFILE_OBJECT fileObject)
+{
+    ULONG i;
+    if (!g_decLockInit || fileObject == NULL) {
+        return;
+    }
+    KeWaitForSingleObject(&g_decLock, Executive, KernelMode, FALSE, NULL);
+    for (i = 0; i < VENUS_MAX_SESSIONS; i++) {
+        if (g_sessions[i].active && g_sessions[i].ownerFileObject == fileObject) {
+            VLog("[dec] CLEANUP closing leaked sid=0x%08X for fileObj=%p proc=%p\r\n",
+                 g_sessions[i].sessionId, fileObject, g_sessions[i].ownerProcess);
+            (VOID)VenusCloseSession(g_sessions[i].sessionId);
+        }
+    }
+    KeReleaseMutex(&g_decLock, FALSE);
+}
+
+NTSTATUS VenusDecHandleIoctl(PFILE_OBJECT fileObject, ULONG code, PVOID sysBuf,
+                             ULONG inLen, ULONG outLen, ULONG *infoBytes)
 {
     NTSTATUS st = STATUS_INVALID_DEVICE_REQUEST;
     *infoBytes = 0;
@@ -1784,7 +1987,7 @@ NTSTATUS VenusDecHandleIoctl(ULONG code, PVOID sysBuf, ULONG inLen, ULONG outLen
             WIN_IRIS_OPEN_RESP resp;
             RtlCopyMemory(&req, sysBuf, sizeof(req));
             RtlZeroMemory(&resp, sizeof(resp));
-            st = VenusOpenSession(&req, &resp);
+            st = VenusOpenSession(fileObject, &req, &resp);
             if (NT_SUCCESS(st)) {
                 RtlCopyMemory(sysBuf, &resp, sizeof(resp));
                 *infoBytes = sizeof(resp);
@@ -1794,6 +1997,22 @@ NTSTATUS VenusDecHandleIoctl(ULONG code, PVOID sysBuf, ULONG inLen, ULONG outLen
 
     case IOCTL_IRIS_DECODE_FRAME:
         st = VenusDecodeFrame(sysBuf, inLen, outLen, infoBytes);
+        break;
+
+    case IOCTL_IRIS_ATTACH_GPU_BUFS:
+        if (inLen < sizeof(WIN_IRIS_ATTACH_BUFS_REQ) || outLen < sizeof(WIN_IRIS_ATTACH_BUFS_RESP)) {
+            st = STATUS_BUFFER_TOO_SMALL;
+        } else {
+            WIN_IRIS_ATTACH_BUFS_REQ req;
+            WIN_IRIS_ATTACH_BUFS_RESP resp;
+            RtlCopyMemory(&req, sysBuf, sizeof(req));
+            RtlZeroMemory(&resp, sizeof(resp));
+            st = VenusAttachGpuBufsGem(&req, &resp);
+            if (NT_SUCCESS(st)) {
+                RtlCopyMemory(sysBuf, &resp, sizeof(resp));
+                *infoBytes = sizeof(resp);
+            }
+        }
         break;
 
     case IOCTL_IRIS_ATTACH_GPU_BUFS_VA:

@@ -1,0 +1,11 @@
+{
+  "mesa_commit": "3b45ed48e81f5237e66199add1d4aaa25150e270",
+  "mesa_archive_sha256": "9d6fd39841a610c7687d94acca8e252d86438051f10530e8608f3d2487a3dc58",
+  "reference_head": "e0a52d6166af",
+  "overlay": "ref/Adreno740-UMD-Mesa/apply_turnip_27.py",
+  "wgl_overlay": "ref/Adreno740-UMD-Mesa/freedreno-native-ogl27.patch",
+  "toolchain": "/opt/llvm-mingw",
+  "architectures": ["arm64", "x64", "x86"],
+  "jobs": 1,
+  "output": "dby-a650-sheng/out/umd/mesa"
+}

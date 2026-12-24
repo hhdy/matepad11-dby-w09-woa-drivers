@@ -308,8 +308,6 @@ typedef struct _EG_HW {
     A650_PREEMPT_SCHED Preempt;             // 0x0528: Adreno 650 hardware 4-ring CP_PREEMPT
 } EG_HW;
 
-struct _EG_PROCESS;                     // 0x0558: forward (defined with the process table below)
-
 // W2b: one submission waiting for the worker.  Root[] is the submitting process's level 1
 // entries for GPU VA 1-4 GB at submit time (the process may be gone when the worker runs).
 typedef struct _EG_SUBMIT {
@@ -318,7 +316,6 @@ typedef struct _EG_SUBMIT {
     UINT RenderSeq;                         // 0x0549: Adapter-wide monotonic sequence for cross-node display/BO sync
     ULONG RingId;                           // 0x0528: target hardware ring (0=sys, 1=dwm/gdi, 2=3d, 3=async)
     BOOLEAN Virtual, RootOk;
-    BOOLEAN IsCompositor;                   // 0x0558: submitted by the DWM process (owner snapshot at enqueue)
     LONG ProcGen;                           // 0x053C: per-process TLB generation snapshot
     ULONG64 Va;
     UINT Size;
@@ -328,9 +325,6 @@ typedef struct _EG_SUBMIT {
     // pool (freed when the submission runs or is dropped).  NULL: run Va/Size as one IB.
     struct elish_ib *Ibs;
     ULONG IbCount;
-    // 0x0558: ONLY valid during EgQueueSubmit() (synchronous owner bookkeeping: per-process
-    // LastSubmittedRenderSeq + DWM submit state).  Cleared in the queued copy; never retained.
-    struct _EG_PROCESS *OwnerProc;
 } EG_SUBMIT;
 
 // W2b4: dxgmms2 22621 VidSchiSendToExecutionQueue calls DxgkDdiSubmitCommand(Virtual) and only
@@ -355,7 +349,6 @@ typedef struct _EG_INFLIGHT {
     ULONG64 SubmitTime;
     ULONG64 QpcStart;
     struct elish_ib *Ibs;
-    BOOLEAN IsCompositor;                   // 0x0558: advance g_DwmLastCompletedRenderSeq on retire (integer only)
 } EG_INFLIGHT;
 
 // ---- adapter state ---------------------------------------------------------------------
@@ -387,7 +380,6 @@ typedef struct _EG_ADAPTER {
     ULONG QueueHead[EG_NODE_COUNT], QueueTail[EG_NODE_COUNT];
     ULONG NodePickCursor;                   // 0x0549: round-robin cursor across 3D/Async nodes
     ULONG PagingBurst;                      // 0x0549: prevent Node 1 paging burst starvation
-    ULONG DwmBurst;                         // 0x055E: prioritize Node 0 (DWM) over Node 2 (App)
     EG_INFLIGHT Inflight[EG_INFLIGHT_MAX];
     ULONG InflightHead, InflightTail;
     volatile LONG PteLogged, PteErrors, MapLogged;
@@ -568,11 +560,6 @@ typedef struct _EG_PROCESS {
     BOOLEAN IsVmProcess;                    // 0x054E: SetVirtualMachineData (WSL2 / GPU-PV)
     BOOLEAN IsLinuxVm;
     GUID VmGuid;
-    /* 0x0558: per-process RenderSeq + compositor marker.  Only integers are kept here; queued
-     * and in-flight submissions never hold an EG_PROCESS pointer (no UAF after DestroyProcess). */
-    ULONG ProcessId;                        // owning PID (fallback match when OwnerEProc is NULL)
-    BOOLEAN IsCompositor;                   // image name is exactly "dwm.exe"
-    volatile LONG LastSubmittedRenderSeq;   // last RenderSeq enqueued by this process (0 = none yet)
 } EG_PROCESS;
 
 typedef struct _EG_DEVICE {
@@ -617,14 +604,6 @@ typedef struct _EG_ALLOCATION {
     volatile LONG DirectIova;
     volatile LONG DirectGen;
     volatile LONG DirectFence;
-    /* 0x0558: compositor handoff tracking (RedirectedFlip -> WAIT_SCANOUT_IDLE, 6S Pro parity). */
-    volatile LONG PresentedDwmSubmitSeq;    // g_DwmSubmitSeq snapshot when handed to DWM
-    volatile LONG RedirectedActive;         // 1 = handed to DWM, app must wait for DWM compose idle
-    volatile LONG DirectDwm;                // DirectFence is the compositor's own RenderSeq (not global)
-    volatile LONG DirectSubSeq;             /* 0x055H: g_DwmSubmitSeq snapshot at DPIN time */
-    volatile LONG ConsumerRenderSeq;        /* 0x055I: snapshotted DWM RenderSeq once released (6S Pro ConsumerFence parity) */
-    BOOLEAN IsDwmOwned;                     // created by the compositor process (MPO layer DWM tag)
-    BOOLEAN IsScanout;                      // 0x055A (1.3): CPU/GPU scanout allocation -> leaf PTEs NC
 } EG_ALLOCATION;
 #define EG_ALLOC_MAGIC 0x434c4145u          // 'EALC'
 // D1b-3a: a handle dxgkrnl passes back is one of our allocations (kernel address + magic).
@@ -1841,11 +1820,6 @@ static volatile LONG g_MdssDirectUserMisses;
 static volatile LONG g_MdssDirectUserFails;
 static volatile LONG g_MdssDirectLastErr;
 static volatile LONG g_EflpFlips;
-/* 0x0557: WAIT_SCANOUT_IDLE WDDM-allocation path counters (packed into one perf line). */
-static volatile LONG g_WaitScanCalls;
-static volatile LONG g_WaitScanAllocs;
-static volatile LONG g_WaitScanWaited;
-static volatile LONG g_WaitScanTimeouts;
 
 static VOID EgMdssSmmuTlbiCb(VOID)
 {
@@ -2263,7 +2237,7 @@ static BOOLEAN EgMdssDirectScanout(ULONG firstPage, ULONG pages)
  * time, never overwrite the active scanout slot, and never hold g_MdssDirectLock across EgFlipWait). */
 static volatile LONG g_MdssDirectArmed = 0;
 static volatile LONG g_MdssDirectPending = 0;
-/* 0x055H: g_MdssDirectHoldTicks replaced by g_MdssDirectArmHoldTicks / g_MdssDirectPendHoldTicks */
+static volatile LONG g_MdssDirectHoldTicks = 0;
 static LONGLONG      g_MdssDirectArmedAddr = 0;
 static LONGLONG      g_MdssDirectLatchedAddr = 0;
 static LONG          g_MdssDirectQueuedSlot = -1;
@@ -2278,41 +2252,6 @@ static LONG64        g_MdssDirectArmedPresentIds[DPU6_MPO_MAX_PLANES];
 static volatile LONG g_MdssDirectArmedPidCount = 0;
 static volatile LONG g_MdssDirectArmedPidValid = 0;
 static volatile LONG g_MdssDirectArmedPidLayer = 0;
-/* 0x0558: 1 = the currently armed flip belongs to the compositor (DWM); consumed only when
- * EgVsyncLatchedAddress() confirms that armed snapshot was latched by hardware. */
-static volatile LONG g_MdssDirectArmedDwm = 0;
-/* 0x0558: g_DwmSubmitSeq snapshot taken when a compositor flip is ARMED.  The latch-confirm
- * path publishes THIS value as g_DwmLastFlipSubmitSeq (not the then-current submit seq), so a
- * DWM submit that happened after the arm is never mis-attributed to the older latched flip. */
-static volatile LONG g_MdssDirectArmedDwmSeq = 0;
-static volatile LONG g_MdssDirectArmedDwmRenderSeq = 0; /* 0x055I: armed DWM frame RenderSeq */
-static volatile LONG64 g_DwmFlipSnapshot = 0;           /* 0x055I: high32=subSeq, low32=dwmRenderSeq */
-static volatile LONG g_RedirectedProducerWatermark = 0; /* 0x055I: highest App RenderSeq already handed to DWM */
-static volatile LONG g_CausalBarrierHits = 0;           /* 0x055I: times Node 2 overtook Node 0 to preserve App->DWM order */
-
-static __forceinline BOOLEAN EgConsumerReleased(LONG baseline, LONG64 flipSnap)
-{
-    UINT fSeq = (UINT)((ULONGLONG)flipSnap >> 32);
-    UINT fRender = (UINT)((ULONGLONG)flipSnap & 0xFFFFFFFFull);
-    return (fRender != 0u && (LONG)(fSeq - (UINT)baseline) > 0) ? TRUE : FALSE;
-}
-
-static __forceinline VOID EgAdvanceRedirectedWatermark(LONG prodSeq)
-{
-    LONG cur;
-    if (prodSeq == 0) {
-        return;
-    }
-    for (;;) {
-        cur = InterlockedCompareExchange(&g_RedirectedProducerWatermark, 0, 0);
-        if (cur != 0 && (LONG)((UINT)prodSeq - (UINT)cur) <= 0) {
-            return;
-        }
-        if (InterlockedCompareExchange(&g_RedirectedProducerWatermark, prodSeq, cur) == cur) {
-            return;
-        }
-    }
-}
 
 /* 0x0545/0x0547 (C1/C2/C5/W-C1): Serialized odd/even seqlock g_DfpGen + atomic g_DfpJobId +
  * atomic g_DfpBusy try-lock so writers NEVER interleave or leave g_DfpGen odd. */
@@ -2327,38 +2266,12 @@ static volatile LONG g_DfpJobIdGen = 0;
 static ULONG         g_DfpSlot = 0;
 static ULONG         g_DfpIova = 0;
 static UINT          g_DfpFence = 0;
-static volatile LONG g_DfpFenceDwm = 0;     /* 0x0558: g_DfpFence is DWM's own RenderSeq */
-static LONG          g_DfpDwmSubSeq = 0;    /* 0x055H: frame-owned g_DwmSubmitSeq snapshot */
 static LONG          g_DfpEpoch = 0;
 static LONGLONG      g_DfpPrimAddr = 0;
 static PEPROCESS     g_DfpProc = NULL;
 static ULONGLONG     g_DfpCpuVa = 0;
 static EG_ADAPTER   *g_DfpAdapter = NULL;
 static KEVENT        g_DfpWakeEvent;
-static KDPC          g_DfpWakeDpc;
-static volatile LONG g_DfpWakeQueued, g_DfpWakeDelivered;
-static KDEFERRED_ROUTINE EgDfpWakeDpcRoutine;
-static VOID EgDfpWakeDpcRoutine(PKDPC dpc, PVOID ctx, PVOID arg1, PVOID arg2)
-{
-    UNREFERENCED_PARAMETER(dpc);
-    UNREFERENCED_PARAMETER(ctx);
-    UNREFERENCED_PARAMETER(arg1);
-    UNREFERENCED_PARAMETER(arg2);
-    if (g_DfpInit && !g_DfpStop && g_DfpHasJob) {
-        InterlockedIncrement(&g_DfpWakeDelivered);
-        KeSetEvent(&g_DfpWakeEvent, IO_NO_INCREMENT, FALSE);
-    }
-}
-
-static VOID EgDfpKickPublishedJob(VOID)
-{
-    if (!g_DfpInit || g_DfpStop) return;
-    if (KeGetCurrentIrql() <= DISPATCH_LEVEL) {
-        KeSetEvent(&g_DfpWakeEvent, IO_NO_INCREMENT, FALSE);
-    } else if (KeInsertQueueDpc(&g_DfpWakeDpc, NULL, NULL)) {
-        InterlockedIncrement(&g_DfpWakeQueued);
-    }
-}
 static PVOID         g_DfpThread = NULL;
 static volatile LONG g_DfpAsyncFlips = 0;
 static volatile LONG g_DfpAsyncTimeouts = 0;
@@ -2371,442 +2284,6 @@ static volatile LONG64 g_DfpPresentId = 0;
 static volatile LONG g_DfpHasPresentId = 0;
 static volatile LONG g_DfpExpectPinGen = 0;
 
-/* 0x055H (Defense 1): Dedicated high-res timer for VBlank 160-line PROG_FETCH avoidance
- * inside EgDirectFlipThreadProc (mirrors 6S Pro disp.c:8773 g_MpoFlushTimer / g_MpoFlushEvt). */
-static KEVENT        g_DfpVblankEvent;
-static PEX_TIMER     g_DfpVblankTimer = NULL;
-static volatile LONG g_DfpVblankDefers = 0;
-static volatile LONG g_DfpVblankBypasses = 0;
-static volatile LONG g_VsyncArmedPromotedWhilePending = 0;
-static volatile LONG g_MdssDirectArmHoldTicks = 0;
-static volatile LONG g_MdssDirectPendHoldTicks = 0;
-
-static EXT_CALLBACK EgDfpVblankTimerCb;
-static VOID EgDfpVblankTimerCb(PEX_TIMER Timer, PVOID Context)
-{
-    UNREFERENCED_PARAMETER(Timer);
-    UNREFERENCED_PARAMETER(Context);
-    KeSetEvent(&g_DfpVblankEvent, IO_NO_INCREMENT, FALSE);
-}
-
-/* ===================== 0x0558: compositor (DWM) sync state =============================
- * Port of the 6S Pro msm.c:92-272 DWM compose state machine:
- *  - g_DwmSubmitSeq: bumps for every DWM 3D/async submission that carries an IB list.
- *  - g_DwmLastFlipSubmitSeq: snapshot of g_DwmSubmitSeq taken when a DWM flip is CONFIRMED
- *    hardware-latched (EgVsyncLatchedAddress -> EgDpuIsFlipLatched true -> promote).
- *  - g_DwmLastRenderSeq / g_DwmLastCompletedRenderSeq: DWM's latest 3D submit RenderSeq and its
- *    own completion watermark, advanced when that exact inflight slot retires -- NOT when the
- *    global contiguous RenderSeqCompleted catches up with older/later App submissions.
- *  - g_DwmLastSubmitQpc / g_DwmLastFlipQpc: 150 ms "DWM is active" gate.
- *  - g_DwmComposeEvent: NotificationEvent slept on by non-DWM WAIT_SCANOUT_IDLE waiters and
- *    woken by EgDwmNotifyCompositorFlip (directly at <= DISPATCH_LEVEL, via DPC above it).
- * IRQL rules: the event is only ever set at <= DISPATCH_LEVEL (DPC or direct).  No waiter
- * touches any spinlock above DISPATCH_LEVEL; waits happen at PASSIVE_LEVEL with a timeout. */
-static KSPIN_LOCK        g_DwmComposeLock;
-static KEVENT            g_DwmComposeEvent;
-static KDPC              g_DwmComposeWakeDpc;
-static volatile LONG     g_DwmComposeReady = 0;
-static volatile LONG     g_DwmComposeInited = 0;
-static volatile LONG     g_DwmSubmitSeq = 1;
-static volatile LONG     g_DwmLastFlipSubmitSeq = 1;
-static volatile LONG     g_DwmLastRenderSeq = 0;
-static volatile LONG     g_DwmLastCompletedRenderSeq = 0;
-static volatile LONG64   g_DwmLastSubmitQpc = 0;
-static volatile LONG64   g_DwmLastFlipQpc = 0;
-static volatile LONG     g_DwmLastRing0Fence = 0;   /* latest DWM GPU submit RenderSeq (ring0 fence surrogate) */
-
-/* 0x0558: diagnostics for the new sync paths (packed into perf lines). */
-static volatile LONG g_DwmWaitCalls = 0;        /* EgWaitDwmComposeIdle entries for a redirected alloc */
-static volatile LONG g_DwmWaitWaited = 0;       /* entries that actually slept on g_DwmComposeEvent */
-static volatile LONG g_DwmWaitTimeouts = 0;     /* entries that hit the timeout budget */
-static volatile LONG g_DwmWaitSeqDelta = 0;     /* sum of positive (flipSeq - baseline) observed */
-static volatile LONG g_DwmPresentMarks = 0;     /* EgPresent(RedirectedFlip) handoff marks */
-static volatile LONG g_DwmProduceWaits = 0;     /* EgPresent waited for the producer's own RenderSeq */
-static volatile LONG g_DwmProduceTmos = 0;      /* ... and that wait returned FALSE */
-
-/* 0x0558: per-process registry used ONLY to look up the CURRENT process's EG_PROCESS from
- * DPIN / RedirectedFlip / CreateAllocation.  EG_PROCESS pointers live here (added in
- * EgCreateProcess, removed under the same spinlock in EgDestroyProcess before the pool is freed);
- * lookups copy integers under the lock and never hand a pointer out.  Queued/in-flight
- * submissions keep only RenderSeq/IsCompositor integers -> no UAF after process exit. */
-/* 0x0559: ring-safe diagnostics.  All are cumulative; take deltas between the 30 s perf
- * windows.  They go into perf: lines so they survive the KEEP/ring log split. */
-static volatile LONG g_CreateProcCalls = 0;        /* DxgkDdiCreateProcess entries */
-static volatile LONG g_DestroyProcCalls = 0;       /* DxgkDdiDestroyProcess entries */
-static volatile LONG g_ProcTableUsed = 0;          /* live entries in g_ProcTable */
-static volatile LONG g_ProcTableFull = 0;          /* EgProcTableAdd had no free slot */
-static volatile LONG g_CompositorPid = 0;          /* PID of the last IsCompositor process */
-static volatile LONG g_NonDwmGpuSubmits = 0;       /* IbCount>0, owner is not the compositor */
-static volatile LONG g_DwmSubmitsNode[EG_NODE_COUNT];   /* DWM IbCount>0 submits per node */
-static volatile LONG g_WaitScanCallerDwm = 0;      /* WAIT_SCANOUT_IDLE escapes from dwm.exe */
-static volatile LONG g_WaitScanCallerNonDwm = 0;   /* WAIT_SCANOUT_IDLE escapes from others */
-static volatile LONG g_DfpImmFail[5] = { 0, 0, 0, 0, 0 }; /* why single-plane MPO3 missed immediate:
-                                                      * 0 fence, 1 EgFlipPending, 2 nearVblank,
-                                                      * 3 g_DfpHasJob, 4 g_DfpBusy */
-/* 0x055A: MARK_REDIRECTED handoff (UMD escape) + 1.3 scanout-hint / NC-PTE counters. */
-static volatile LONG g_MarkRedirectCalls = 0;    /* MARK_REDIRECTED escapes received */
-static volatile LONG g_MarkRedirectOk = 0;       /* allocation resolved, PresentedDwmSubmitSeq+Active set */
-static volatile LONG g_MarkRedirectSkipped = 0;  /* DWM itself, or allocation not resolvable */
-static volatile LONG g_ScanoutHintTid = 0;       /* thread that got SCANOUT_HINT(1) */
-static volatile LONG g_ScanoutHintOn = 0;        /* SCANOUT_HINT window is open */
-static volatile LONG g_ScanoutAllocs = 0;        /* allocations marked IsScanout */
-static volatile LONG g_ScanoutNcPtes = 0;        /* leaf PTEs forced to NC (MAIR0[0]=0x44) */
-
-/* 0x055A (1.3): true while the current thread is inside a UMD SCANOUT_HINT(1)..(0) window. */
-static BOOLEAN EgScanoutHintActive(VOID)
-{
-    if (InterlockedCompareExchange(&g_ScanoutHintOn, 0, 0) == 0) {
-        return FALSE;
-    }
-    return (InterlockedCompareExchange(&g_ScanoutHintTid, 0, 0) ==
-            (LONG)(ULONG_PTR)PsGetCurrentThreadId()) ? TRUE : FALSE;
-}
-#define EG_PROC_TABLE_MAX 128u
-static KSPIN_LOCK   g_ProcTableLock;
-static volatile LONG g_ProcTableInit = 0;
-static EG_PROCESS  *g_ProcTable[EG_PROC_TABLE_MAX];
-
-static BOOLEAN EgAsciiEqI(const CHAR *a, const CHAR *b);
-static BOOLEAN EgIsCriticalSystemProcess(VOID);
-static BOOLEAN EgWaitDwmRenderSeq(UINT targetSeq, ULONG timeoutMs);
-
-static VOID EgProcTableEnsure(VOID)
-{
-    if (InterlockedCompareExchange(&g_ProcTableInit, 1, 0) == 0) {
-        KeInitializeSpinLock(&g_ProcTableLock);
-    }
-}
-
-static VOID EgProcTableAdd(EG_PROCESS *p)
-{
-    KIRQL irql;
-    ULONG i, freeIdx = EG_PROC_TABLE_MAX;
-    if (p == NULL) {
-        return;
-    }
-    EgProcTableEnsure();
-    KeAcquireSpinLock(&g_ProcTableLock, &irql);
-    for (i = 0u; i < EG_PROC_TABLE_MAX; i++) {
-        if (g_ProcTable[i] == p) {
-            freeIdx = i;
-            break;
-        }
-        if (g_ProcTable[i] == NULL && freeIdx == EG_PROC_TABLE_MAX) {
-            freeIdx = i;
-        }
-    }
-    if (freeIdx < EG_PROC_TABLE_MAX) {
-        if (g_ProcTable[freeIdx] != p) {
-            g_ProcTable[freeIdx] = p;
-            InterlockedIncrement(&g_ProcTableUsed);
-        }
-    } else {
-        InterlockedIncrement(&g_ProcTableFull);
-    }
-    KeReleaseSpinLock(&g_ProcTableLock, irql);
-}
-
-static VOID EgProcTableRemove(EG_PROCESS *p)
-{
-    KIRQL irql;
-    ULONG i;
-    BOOLEAN found = FALSE;
-    if (p == NULL) {
-        return;
-    }
-    EgProcTableEnsure();
-    KeAcquireSpinLock(&g_ProcTableLock, &irql);
-    for (i = 0u; i < EG_PROC_TABLE_MAX; i++) {
-        if (g_ProcTable[i] == p) {
-            g_ProcTable[i] = NULL;
-            found = TRUE;
-        }
-    }
-    if (found) {
-        InterlockedDecrement(&g_ProcTableUsed);
-    }
-    KeReleaseSpinLock(&g_ProcTableLock, irql);
-}
-
-/* 0x0558: snapshot the CURRENT process's compositor flag and last submitted RenderSeq.
- * Returns TRUE when the current process has a registered EG_PROCESS (values copied under the
- * registry spinlock; the EG_PROCESS pointer is never returned). */
-static BOOLEAN EgProcCurrentSnapshot(BOOLEAN *pIsCompositor, LONG *pLastSubmitSeq)
-{
-    PEPROCESS cur = PsGetCurrentProcess();
-    ULONG curPid = (ULONG)(ULONG_PTR)PsGetCurrentProcessId();
-    KIRQL irql;
-    ULONG i;
-    BOOLEAN found = FALSE;
-    BOOLEAN comp = FALSE;
-    LONG seq = 0;
-
-    if (pIsCompositor != NULL) {
-        *pIsCompositor = FALSE;
-    }
-    if (pLastSubmitSeq != NULL) {
-        *pLastSubmitSeq = 0;
-    }
-    if (KeGetCurrentIrql() != PASSIVE_LEVEL) {
-        return FALSE;
-    }
-    EgProcTableEnsure();
-    KeAcquireSpinLock(&g_ProcTableLock, &irql);
-    for (i = 0u; i < EG_PROC_TABLE_MAX; i++) {
-        EG_PROCESS *p = g_ProcTable[i];
-        if (p == NULL) {
-            continue;
-        }
-        /* 0x0559: require BOTH the EPROCESS pointer and the PID to match.  If DestroyProcess
-         * is never called (0x0558 logs showed 0 ddi DestroyProcess), a stale entry whose
-         * EPROCESS address was recycled for a new process can no longer alias a normal
-         * process onto the old compositor entry. */
-        if (p->OwnerEProc == cur && p->ProcessId == curPid) {
-            comp = (p->IsCompositor != FALSE);
-            seq = InterlockedCompareExchange(&p->LastSubmittedRenderSeq, 0, 0);
-            found = TRUE;
-            break;
-        }
-    }
-    KeReleaseSpinLock(&g_ProcTableLock, irql);
-    if (pIsCompositor != NULL) {
-        *pIsCompositor = comp;
-    }
-    if (pLastSubmitSeq != NULL) {
-        *pLastSubmitSeq = seq;
-    }
-    return found;
-}
-
-/* 0x0558: TRUE when the calling process is the compositor (dwm.exe), via the EG_PROCESS table. */
-static BOOLEAN EgProcCurrentIsCompositor(VOID)
-{
-    BOOLEAN comp = FALSE;
-    (VOID)EgProcCurrentSnapshot(&comp, NULL);
-    return comp;
-}
-
-static BOOLEAN EgIsDwmImage(PEPROCESS proc)
-{
-    const CHAR *name;
-    if (proc == NULL) {
-        return FALSE;
-    }
-    name = (const CHAR *)PsGetProcessImageFileName(proc);
-    return (name != NULL && EgAsciiEqI(name, "dwm.exe")) ? TRUE : FALSE;
-}
-
-/* 0x0558: max-update the compositor's own completion watermark.  Called when a submission
- * enqueued by DWM retires (normal completion, software fallback, drop or reset discard). */
-static VOID EgDwmNoteCompleted(LONG seq)
-{
-    LONG cur, prev;
-    BOOLEAN advanced = FALSE;
-
-    if (seq == 0) {
-        return;
-    }
-    cur = InterlockedCompareExchange(&g_DwmLastCompletedRenderSeq, 0, 0);
-    while ((LONG)(seq - cur) > 0) {
-        prev = InterlockedCompareExchange(&g_DwmLastCompletedRenderSeq, seq, cur);
-        if (prev == cur) {
-            advanced = TRUE;
-            break;
-        }
-        cur = prev;
-    }
-    /* Wake the direct-flip worker if it is polling the DWM watermark (same event as 0x0549). */
-    if (advanced && InterlockedCompareExchange(&g_MdssDirectPending, 0, 0) != 0 &&
-        InterlockedCompareExchange(&g_DfpInit, 0, 0) != 0 &&
-        KeGetCurrentIrql() <= DISPATCH_LEVEL) {
-        KeSetEvent(&g_DfpWakeEvent, 0, FALSE);
-    }
-}
-
-/* 0x0558: DPC-safe wake used only when a compositor flip is confirmed above DISPATCH_LEVEL. */
-static VOID EgDwmComposeWakeDpcRoutine(PKDPC Dpc, PVOID ctx, PVOID arg1, PVOID arg2)
-{
-    UNREFERENCED_PARAMETER(Dpc);
-    UNREFERENCED_PARAMETER(ctx);
-    UNREFERENCED_PARAMETER(arg1);
-    UNREFERENCED_PARAMETER(arg2);
-    if (InterlockedCompareExchange(&g_DwmComposeReady, 0, 0) == 0) {
-        return;
-    }
-    KeAcquireSpinLockAtDpcLevel(&g_DwmComposeLock);
-    KeSetEvent(&g_DwmComposeEvent, IO_NO_INCREMENT, FALSE);
-    KeReleaseSpinLockFromDpcLevel(&g_DwmComposeLock);
-}
-
-/* 0x0558/0x055I: mirror of 6S Pro V2 MsmNotifyCompositorFlip(): atomically and monotonically
- * publish (subSeq, dwmRenderSeq) into g_DwmFlipSnapshot, stamp the flip QPC, and wake waiters. */
-static VOID EgDwmNotifyCompositorFlip(LONG flipSubmitSeq, UINT flipRenderSeq)
-{
-    LONG subSeq;
-    UINT renderSeq;
-    LONG64 newSnap, oldSnap;
-    BOOLEAN advanced = FALSE;
-    LARGE_INTEGER now;
-
-    if (InterlockedCompareExchange(&g_DwmComposeReady, 0, 0) == 0) {
-        return;
-    }
-    subSeq = flipSubmitSeq;
-    if (subSeq == 0) {
-        subSeq = InterlockedCompareExchange(&g_DwmSubmitSeq, 0, 0);
-        if (subSeq == 0) {
-            subSeq = 1;
-        }
-    }
-    renderSeq = (flipRenderSeq != 0u)
-        ? flipRenderSeq
-        : (UINT)InterlockedCompareExchange(&g_DwmLastRenderSeq, 0, 0);
-
-    newSnap = (LONG64)(((ULONGLONG)(ULONG)subSeq << 32) | (ULONGLONG)renderSeq);
-    for (;;) {
-        UINT oldSub, oldRen;
-        oldSnap = InterlockedCompareExchange64(&g_DwmFlipSnapshot, 0, 0);
-        oldSub = (UINT)((ULONGLONG)oldSnap >> 32);
-        oldRen = (UINT)((ULONGLONG)oldSnap & 0xFFFFFFFFull);
-        if (oldSnap != 0 &&
-            ((LONG)((UINT)subSeq - oldSub) < 0 ||
-             ((UINT)subSeq == oldSub && (LONG)(renderSeq - oldRen) <= 0))) {
-            break;
-        }
-        if (InterlockedCompareExchange64(&g_DwmFlipSnapshot, newSnap, oldSnap) == oldSnap) {
-            advanced = TRUE;
-            break;
-        }
-    }
-    if (advanced) {
-        for (;;) {
-            LONG curFlip = InterlockedCompareExchange(&g_DwmLastFlipSubmitSeq, 0, 0);
-            if (curFlip != 0 && (LONG)((UINT)subSeq - (UINT)curFlip) <= 0) {
-                break;
-            }
-            if (InterlockedCompareExchange(&g_DwmLastFlipSubmitSeq, subSeq, curFlip) == curFlip) {
-                break;
-            }
-        }
-    }
-    now = KeQueryPerformanceCounter(NULL);
-    InterlockedExchange64(&g_DwmLastFlipQpc, now.QuadPart);
-    if (KeGetCurrentIrql() <= DISPATCH_LEVEL) {
-        KIRQL irql;
-        KeAcquireSpinLock(&g_DwmComposeLock, &irql);
-        KeSetEvent(&g_DwmComposeEvent, IO_NO_INCREMENT, FALSE);
-        KeReleaseSpinLock(&g_DwmComposeLock, irql);
-    } else {
-        (VOID)KeInsertQueueDpc(&g_DwmComposeWakeDpc, NULL, NULL);
-    }
-}
-
-/* 0x0558: initialize the compose state exactly once (DriverEntry); a later display restart only
- * re-arms g_DwmComposeReady and must NOT re-initialize a spinlock/event/DPC that may be in use. */
-static VOID EgDwmComposeInit(VOID)
-{
-    if (InterlockedCompareExchange(&g_DwmComposeInited, 1, 0) == 0) {
-        KeInitializeSpinLock(&g_DwmComposeLock);
-        KeInitializeEvent(&g_DwmComposeEvent, NotificationEvent, FALSE);
-        KeInitializeDpc(&g_DwmComposeWakeDpc, EgDwmComposeWakeDpcRoutine, NULL);
-        InterlockedExchange(&g_DwmSubmitSeq, 1);
-        InterlockedExchange(&g_DwmLastFlipSubmitSeq, 1);
-        InterlockedExchange(&g_DwmLastRenderSeq, 0);
-        InterlockedExchange(&g_DwmLastCompletedRenderSeq, 0);
-        InterlockedExchange(&g_DwmLastRing0Fence, 0);
-        InterlockedExchange64(&g_DwmLastSubmitQpc, 0);
-        InterlockedExchange64(&g_DwmLastFlipQpc, 0);
-        InterlockedExchange64(&g_DwmFlipSnapshot, 0);
-        InterlockedExchange(&g_RedirectedProducerWatermark, 0);
-    }
-    KeClearEvent(&g_DwmComposeEvent);
-    InterlockedExchange(&g_DwmComposeReady, 1);
-}
-
-/* 0x0558: display stop: stop waking and flush any queued compose-wake DPC before unload. */
-static VOID EgDwmComposeStop(VOID)
-{
-    if (InterlockedCompareExchange(&g_DwmComposeInited, 0, 0) == 0) {
-        return;
-    }
-    InterlockedExchange(&g_DwmComposeReady, 0);
-    (VOID)KeRemoveQueueDpc(&g_DwmComposeWakeDpc);
-    KeFlushQueuedDpcs();
-}
-
-/* 0x0558: 6S Pro "DWM active" gate (msm.c:206-213): a compositor submit OR flip within 150 ms. */
-static BOOLEAN EgDwmIsActive(LARGE_INTEGER *pFreqOut, LONG64 *pNowOut)
-{
-    LARGE_INTEGER freq = { 0 };
-    LONG64 now = KeQueryPerformanceCounter(&freq).QuadPart;
-    LONG64 lastFlip, lastSub, win;
-
-    if (pFreqOut != NULL) {
-        *pFreqOut = freq;
-    }
-    if (pNowOut != NULL) {
-        *pNowOut = now;
-    }
-    if (freq.QuadPart <= 0) {
-        return FALSE;
-    }
-    lastFlip = InterlockedCompareExchange64(&g_DwmLastFlipQpc, 0, 0);
-    lastSub = InterlockedCompareExchange64(&g_DwmLastSubmitQpc, 0, 0);
-    win = (freq.QuadPart * 150LL) / 1000LL;
-    return ((lastFlip > 0 && (now - lastFlip) <= win) ||
-            (lastSub > 0 && (now - lastSub) <= win)) ? TRUE : FALSE;
-}
-
-/* 0x0558/0x055I (R1): 6S Pro V2 snapshot semantics for RedirectedFlip handoff.
- * Releases as soon as g_DwmFlipSnapshot advances strictly past baseline (no curSubSeq-curFlipSeq
- * deadlock!) and latches that exact DWM RenderSeq into al->ConsumerRenderSeq so later DWM frames
- * can never extend this buffer's wait.  Lock-free; PASSIVE_LEVEL callers. */
-static BOOLEAN EgDwmComposePending(EG_ALLOCATION *al)
-{
-    LONG baseline;
-    LONG64 snap;
-    UINT cSeq;
-
-    if (al == NULL) {
-        return FALSE;
-    }
-    if (EgIsCriticalSystemProcess()) {
-        return FALSE;                   /* DWM / critical processes are never held back */
-    }
-    if (InterlockedCompareExchange(&al->RedirectedActive, 0, 0) != 0) {
-        baseline = InterlockedCompareExchange(&al->PresentedDwmSubmitSeq, 0, 0);
-        if (baseline == 0) {
-            InterlockedExchange(&al->RedirectedActive, 0);
-        } else if (!EgDwmIsActive(NULL, NULL)) {
-            if (InterlockedCompareExchange(&al->PresentedDwmSubmitSeq, 0, baseline) == baseline) {
-                InterlockedExchange(&al->ConsumerRenderSeq, 0);
-                KeMemoryBarrier();
-                InterlockedExchange(&al->RedirectedActive, 0);
-            }
-            return FALSE;
-        } else {
-            snap = InterlockedCompareExchange64(&g_DwmFlipSnapshot, 0, 0);
-            if (!EgConsumerReleased(baseline, snap)) {
-                return TRUE;
-            }
-            if (InterlockedCompareExchange(&al->PresentedDwmSubmitSeq, 0, baseline) != baseline) {
-                return TRUE;            /* newer handoff replaced the baseline: re-check */
-            }
-            InterlockedExchange(&al->ConsumerRenderSeq, (LONG)(UINT)((ULONGLONG)snap & 0xFFFFFFFFull));
-            KeMemoryBarrier();
-            InterlockedExchange(&al->RedirectedActive, 0);
-        }
-    }
-    cSeq = (UINT)InterlockedCompareExchange(&al->ConsumerRenderSeq, 0, 0);
-    if (cSeq != 0u) {
-        if ((LONG)(cSeq - (UINT)InterlockedCompareExchange(&g_DwmLastCompletedRenderSeq, 0, 0)) > 0) {
-            return TRUE;
-        }
-        (VOID)InterlockedCompareExchange(&al->ConsumerRenderSeq, 0, (LONG)cSeq);
-    }
-    return FALSE;
-}
-
 /* 0x0555: Persistent per-layer MPO3 state + async multi-plane commit queue (6S Pro disp.c parity).
  * Preserves active layers across partial single-layer Independent Flips and defers multi-plane
  * commits to EgDirectFlipThreadProc when GPU RenderSeq or DPU6 CTL_FLUSH is still in flight. */
@@ -2815,10 +2292,6 @@ typedef struct _EG_MPO_LAYER_STATE {
     BOOLEAN   AlphaBlend;
     BOOLEAN   IsNoCopy;
     BOOLEAN   IsSysmem;
-    BOOLEAN   IsCompositor;                 /* 0x0558: owned by DWM (compositor flip notification) */
-    ULONG     DirectFence;                  /* 0x0559: snapshot of the layer allocation's DirectFence */
-    BOOLEAN   DirectDwm;                    /* 0x0559: that fence is the compositor's own RenderSeq */
-    LONG      DirectSubSeq;                 /* 0x055H: snapshot of al->DirectSubSeq */
     ULONG     LayerIndex;
     ULONG     SegmentId;
     LONGLONG  SegmentAddress;
@@ -2951,65 +2424,6 @@ static BOOLEAN EgIsNearVblankDeadline(VOID)
     return FALSE;
 }
 
-/* 0x055H (Defense 1): Sleep cleanly past INTF_1 VBlank (to line ~20 of next frame) when
- * EgDirectFlipThreadProc is about to program VIG0/VIG1 + CTL_FLUSH inside the last 160 lines.
- * Caller MUST NOT hold g_MdssDirectLock.  Returns FALSE if aborted/superseded. */
-static BOOLEAN EgDfpWaitClearOfVblank(EG_ADAPTER *ad, LONG jobId, LONG epoch)
-{
-    ULONG ln, vtotal, remLines;
-    LONGLONG basePeriod100ns, delay100ns;
-    LARGE_INTEGER cap;
-    EXT_SET_PARAMETERS tp;
-
-    if (KeGetCurrentIrql() != PASSIVE_LEVEL ||
-        InterlockedCompareExchange(&g_Intf1State, 0, 0) != 1 ||
-        g_Intf1 == NULL || g_Intf1Vtotal < 1000u) {
-        return TRUE;
-    }
-    vtotal = g_Intf1Vtotal;
-    ln = READ_REGISTER_ULONG((volatile ULONG *)(g_Intf1 + EG_INTF_LINE_COUNT));
-    if (ln < vtotal - 160u) {
-        return TRUE;
-    }
-
-    InterlockedIncrement(&g_DfpVblankDefers);
-    basePeriod100ns = (g_FbHz >= 100u) ? 83333LL : 166667LL;
-    remLines = (ln < vtotal) ? ((vtotal - ln) + 20u) : 20u;
-    delay100ns = ((LONGLONG)remLines * basePeriod100ns) / (LONGLONG)vtotal;
-    if (delay100ns < 2500LL) {
-        delay100ns = 2500LL;        /* 0.25 ms floor */
-    } else if (delay100ns > 25000LL) {
-        delay100ns = 25000LL;       /* 2.5 ms ceiling (160 lines @ 120Hz is ~0.5 ms) */
-    }
-
-    if (g_DfpVblankTimer != NULL) {
-        ExInitializeSetTimerParameters(&tp);
-        tp.NoWakeTolerance = 0;
-        KeClearEvent(&g_DfpVblankEvent);
-        (VOID)ExSetTimer(g_DfpVblankTimer, -delay100ns, 0, &tp);
-        cap.QuadPart = -(delay100ns + 20000LL);
-        (VOID)KeWaitForSingleObject(&g_DfpVblankEvent, Executive, KernelMode, FALSE, &cap);
-        (VOID)ExCancelTimer(g_DfpVblankTimer, NULL);
-    } else {
-        ULONG k;
-        for (k = 0u; k < 60u; k++) {
-            if (!EgIsNearVblankDeadline()) {
-                break;
-            }
-            KeStallExecutionProcessor(10u);
-        }
-    }
-
-    if (InterlockedCompareExchange(&g_DfpStop, 0, 0) != 0 ||
-        InterlockedCompareExchange(&g_DfpJobId, 0, 0) != jobId ||
-        InterlockedCompareExchange(&ad->PowerSuspended, 0, 0) != 0 ||
-        g_MdssSmmuStage1 == 0 ||
-        ad->Epoch != epoch) {
-        return FALSE;
-    }
-    return TRUE;
-}
-
 static ULONG EgReadCtlFlushOr(VOID)
 {
     ULONG i, acc = 0u;
@@ -3079,11 +2493,8 @@ static VOID EgPromoteArmedPresentIds(EG_ADAPTER *a)
     }
 }
 
-/* 0x0558: isDwm = the flip being armed is the compositor's own flip.  Recorded in the armed
- * snapshot (g_MdssDirectArmedDwm) and consumed only when hardware latch is confirmed. */
 static VOID EgDirectFlipArmLocked(EG_ADAPTER *ad, ULONG sl, ULONG iova, LONGLONG curPrim,
-                                  BOOLEAN hasExplicitPid, LONG64 explicitPid,
-                                  BOOLEAN isDwm, LONG dwmSubSeq, UINT dwmRenderSeq)
+                                  BOOLEAN hasExplicitPid, LONG64 explicitPid)
 {
     ULONG i, cbFsr, frameBefore, flushMask;
     LONG prevSlot = g_MdssDirectActiveSlot;
@@ -3116,15 +2527,6 @@ static VOID EgDirectFlipArmLocked(EG_ADAPTER *ad, ULONG sl, ULONG iova, LONGLONG
     }
     g_MdssDirectActiveSlot = (LONG)sl;
     g_MdssDirectArmedAddr = curPrim;
-    LONG armSubSeq = isDwm
-        ? ((dwmSubSeq != 0) ? dwmSubSeq : InterlockedCompareExchange(&g_DwmSubmitSeq, 0, 0))
-        : 0;
-    UINT armRenderSeq = isDwm
-        ? ((dwmRenderSeq != 0u) ? dwmRenderSeq : (UINT)InterlockedCompareExchange(&g_DwmLastRenderSeq, 0, 0))
-        : 0u;
-    InterlockedExchange(&g_MdssDirectArmedDwm, isDwm ? 1 : 0);
-    InterlockedExchange(&g_MdssDirectArmedDwmSeq, armSubSeq);
-    InterlockedExchange(&g_MdssDirectArmedDwmRenderSeq, (LONG)armRenderSeq);
     InterlockedExchange(&g_MdssDirectArmedFrame, (LONG)frameBefore);
     InterlockedExchange(&g_MdssDirectArmedFlushMask, (LONG)flushMask);
     if (hasExplicitPid) {
@@ -3157,11 +2559,7 @@ static VOID EgDirectFlipArmLocked(EG_ADAPTER *ad, ULONG sl, ULONG iova, LONGLONG
     }
     InterlockedExchange(&g_MdssDirectArmed, 1);
     InterlockedExchange(&g_MdssDirectMode, 1);
-    InterlockedExchange(&g_MdssDirectArmHoldTicks, 0);
-    if (isDwm) {
-        /* 0x055I (R2): notify at ARM time (consumer shader has already finished reading app BO). */
-        EgDwmNotifyCompositorFlip(armSubSeq, armRenderSeq);
-    }
+    InterlockedExchange(&g_MdssDirectHoldTicks, 0);
 
     cbFsr = READ_REGISTER_ULONG((volatile ULONG *)(g_AppsSmmu + g_MdssSmmuCbOff + 0x58u));
     if ((cbFsr & ~0x400u) != 0) {
@@ -3184,8 +2582,6 @@ static VOID EgDirectFlipThreadProc(PVOID context)
 {
     LARGE_INTEGER waitTmo;
     LARGE_INTEGER qf = { 0 };
-    LONG lastVbJobId = 0;
-    ULONG vbRetries = 0u;
     UNREFERENCED_PARAMETER(context);
     (VOID)KeQueryPerformanceCounter(&qf);
     if (qf.QuadPart <= 0) {
@@ -3232,8 +2628,6 @@ static VOID EgDirectFlipThreadProc(PVOID context)
             ULONG64 deadline;
             BOOLEAN aborted = FALSE;
             ULONG flipWaited = 0u;
-            BOOLEAN fenceIsDwm = FALSE;
-            LONG dwmSubSeq = 0;
 
             RtlZeroMemory(mpoLayers, sizeof(mpoLayers));
 
@@ -3249,8 +2643,6 @@ static VOID EgDirectFlipThreadProc(PVOID context)
                 sl = g_DfpSlot;
                 iova = g_DfpIova;
                 fence = g_DfpFence;
-                fenceIsDwm = (InterlockedCompareExchange(&g_DfpFenceDwm, 0, 0) != 0);
-                dwmSubSeq = g_DfpDwmSubSeq;
                 epoch = g_DfpEpoch;
                 primAddr = g_DfpPrimAddr;
                 proc = g_DfpProc;
@@ -3274,19 +2666,8 @@ static VOID EgDirectFlipThreadProc(PVOID context)
             KeSetEvent(&g_MdssDirectLock, IO_NO_INCREMENT, FALSE);
 
             /* 0x0544/0x0549: ALWAYS wait for producer GPU RenderSeq (cross-node safe, mirrors Xiaomi Pad 6S Pro)
-             * because VidSch calls MPO3 BEFORE the GPU batch finishes executing!
-             * 0x0558: a compositor-owned fence is checked against DWM's OWN completion watermark
-             * (g_DwmLastCompletedRenderSeq) so older/later Edge batches can no longer hold DWM's
-             * flip in the deferred path; App direct-scan fences keep the global contiguous
-             * RenderSeqCompleted.  (fenceIsDwm is only 1 when the snapshot came from DWM's own
-             * per-process LastSubmittedRenderSeq.) */
-            for (;;) {
-                UINT doneSeq = fenceIsDwm
-                    ? (UINT)InterlockedCompareExchange(&g_DwmLastCompletedRenderSeq, 0, 0)
-                    : (UINT)InterlockedCompareExchange(&ad->RenderSeqCompleted, 0, 0);
-                if ((LONG)(fence - doneSeq) <= 0) {
-                    break;
-                }
+             * because VidSch calls MPO3 BEFORE the GPU batch finishes executing! */
+            while ((LONG)(fence - (UINT)InterlockedCompareExchange(&ad->RenderSeqCompleted, 0, 0)) > 0) {
                 if (InterlockedCompareExchange(&g_DfpStop, 0, 0) != 0 ||
                     InterlockedCompareExchange(&g_DfpJobId, 0, 0) != jobId ||
                     InterlockedCompareExchange(&ad->PowerSuspended, 0, 0) != 0 ||
@@ -3337,26 +2718,10 @@ static VOID EgDirectFlipThreadProc(PVOID context)
                     (VOID)KeWaitForSingleObject(&g_DfpWakeEvent, Executive, KernelMode, FALSE, &waitTmo);
                     continue;
                 }
-                if (jobId != lastVbJobId) {
-                    lastVbJobId = jobId;
-                    vbRetries = 0u;
-                }
-                if (EgIsNearVblankDeadline()) {
-                    if (vbRetries < 4u) {
-                        vbRetries++;
-                        KeSetEvent(&g_MdssDirectLock, IO_NO_INCREMENT, FALSE);
-                        (VOID)EgDfpWaitClearOfVblank(ad, jobId, epoch);
-                        continue;
-                    }
-                    InterlockedIncrement(&g_DfpVblankBypasses);
-                }
                 if (InterlockedCompareExchange(&g_DfpBusy, 1, 0) == 0) {
                     if (InterlockedCompareExchange(&g_MdssDirectArmed, 0, 0) != 0) {
                         g_MdssDirectLatchedAddr = g_MdssDirectArmedAddr;
                         EgPromoteArmedPresentIds(ad);
-                        { LONG prevDwmSeq0559 = InterlockedCompareExchange(&g_MdssDirectArmedDwmSeq, 0, 0);
-                          UINT prevDwmRen055I = (UINT)InterlockedCompareExchange(&g_MdssDirectArmedDwmRenderSeq, 0, 0);
-                          if (prevDwmSeq0559 != 0) EgDwmNotifyCompositorFlip(prevDwmSeq0559, prevDwmRen055I); }
                         InterlockedExchange(&g_MdssDirectArmed, 0);
                         InterlockedExchange(&g_MdssDirectArmSeq, 0);
                         EgMdssDirectClearSuperseded();
@@ -3388,31 +2753,15 @@ static VOID EgDirectFlipThreadProc(PVOID context)
                     (VOID)KeWaitForSingleObject(&g_DfpWakeEvent, Executive, KernelMode, FALSE, &waitTmo);
                     continue;
                 }
-                if (jobId != lastVbJobId) {
-                    lastVbJobId = jobId;
-                    vbRetries = 0u;
-                }
-                if (EgIsNearVblankDeadline()) {
-                    if (vbRetries < 4u) {
-                        vbRetries++;
-                        KeSetEvent(&g_MdssDirectLock, IO_NO_INCREMENT, FALSE);
-                        (VOID)EgDfpWaitClearOfVblank(ad, jobId, epoch);
-                        continue;
-                    }
-                    InterlockedIncrement(&g_DfpVblankBypasses);
-                }
                 if (InterlockedCompareExchange(&g_DfpBusy, 1, 0) == 0) {
                     if (InterlockedCompareExchange(&g_MdssDirectArmed, 0, 0) != 0) {
                         g_MdssDirectLatchedAddr = g_MdssDirectArmedAddr;
                         EgPromoteArmedPresentIds(ad);
-                        { LONG prevDwmSeq0559 = InterlockedCompareExchange(&g_MdssDirectArmedDwmSeq, 0, 0);
-                          UINT prevDwmRen055I = (UINT)InterlockedCompareExchange(&g_MdssDirectArmedDwmRenderSeq, 0, 0);
-                          if (prevDwmSeq0559 != 0) EgDwmNotifyCompositorFlip(prevDwmSeq0559, prevDwmRen055I); }
                         InterlockedExchange(&g_MdssDirectArmed, 0);
                         InterlockedExchange(&g_MdssDirectArmSeq, 0);
                         EgMdssDirectClearSuperseded();
                     }
-                    EgDirectFlipArmLocked(ad, sl, iova, primAddr, hasPid, explicitPid, fenceIsDwm, dwmSubSeq, fence);
+                    EgDirectFlipArmLocked(ad, sl, iova, primAddr, hasPid, explicitPid);
                     InterlockedExchange(&g_DfpBusy, 0);
                     InterlockedIncrement(&g_DfpAsyncFlips);
                 } else {
@@ -3444,12 +2793,6 @@ static VOID EgDirectFlipStart(VOID)
         return;
     }
     KeInitializeEvent(&g_DfpWakeEvent, SynchronizationEvent, FALSE);
-    KeInitializeEvent(&g_DfpVblankEvent, NotificationEvent, FALSE);
-    if (g_DfpVblankTimer == NULL) {
-        g_DfpVblankTimer = ExAllocateTimer(EgDfpVblankTimerCb, NULL, EX_TIMER_HIGH_RESOLUTION);
-    }
-    KeInitializeDpc(&g_DfpWakeDpc, EgDfpWakeDpcRoutine, NULL);
-    EgDwmComposeInit();                     /* 0x0558: (re-)arm compositor sync state before the worker */
     InterlockedExchange(&g_DfpStop, 0);
     InterlockedExchange(&g_DfpHasJob, 0);
     InterlockedExchange(&g_MdssDirectPending, 0);
@@ -3482,16 +2825,9 @@ static VOID EgDirectFlipStop(VOID)
     if (g_DfpThread != NULL) {
         KeSetEvent(&g_DfpWakeEvent, 0, FALSE);
         KeWaitForSingleObject(g_DfpThread, Executive, KernelMode, FALSE, NULL);
-        (VOID)KeRemoveQueueDpc(&g_DfpWakeDpc);
-        KeFlushQueuedDpcs();
         ObDereferenceObject(g_DfpThread);
         g_DfpThread = NULL;
     }
-    if (g_DfpVblankTimer != NULL) {
-        (VOID)ExDeleteTimer(g_DfpVblankTimer, TRUE, TRUE, NULL);
-        g_DfpVblankTimer = NULL;
-    }
-    EgDwmComposeStop();                     /* 0x0558: drop queued compose-wake DPCs before unload */
 }
 
 /* 0x0531: Per-plane CB7 MPO3 pin cache (3 planes -> 0x50/0x52/0x54M IOVA pools) + DDI telemetry */
@@ -3547,8 +2883,7 @@ static VOID EgMdssDirectReleaseProcess(PEPROCESS proc, ULONGLONG cpuVa)
             InterlockedExchange(&g_MdssDirectMode, 0);
             InterlockedExchange(&g_MdssDirectArmed, 0);
             InterlockedExchange(&g_MdssDirectArmedPidValid, 0);
-            InterlockedExchange(&g_MdssDirectArmHoldTicks, 0);
-            InterlockedExchange(&g_MdssDirectPendHoldTicks, 0);
+            InterlockedExchange(&g_MdssDirectHoldTicks, 0);
             g_MdssDirectArmedAddr = 0;
             g_MdssDirectLatchedAddr = 0;
         } else if ((LONG)sl == g_MdssDirectPrevActiveSlot) {
@@ -3623,8 +2958,6 @@ static NTSTATUS EgMdssDirectFlipUser(EG_ADAPTER *ad, struct elish_escape_direct_
     ULONG pages = (ULONG)((EG_FB_SIZE + PAGE_SIZE - 1u) >> PAGE_SHIFT);
     ULONG sl = EG_MDSS_DIRECT_SLOTS, i, iova, w;
     BOOLEAN hit = FALSE;
-    BOOLEAN curIsDwm = FALSE;               /* 0x0558: caller is the compositor process */
-    LONG curLastSeq = 0;                    /* 0x0558: caller's own LastSubmittedRenderSeq */
 
     q->status = 0;
     q->iova = 0;
@@ -3655,7 +2988,6 @@ static NTSTATUS EgMdssDirectFlipUser(EG_ADAPTER *ad, struct elish_escape_direct_
         q->size < EG_FB_SIZE || pages > EG_MDSS_DIRECT_L2_COUNT * 512u) {
         return STATUS_SUCCESS;
     }
-    (VOID)EgProcCurrentSnapshot(&curIsDwm, &curLastSeq);
 
     KeWaitForSingleObject(&g_MdssDirectLock, Executive, KernelMode, FALSE, NULL);
     if (g_MdssSmmuStage1 == 0) {
@@ -3805,21 +3137,8 @@ static NTSTATUS EgMdssDirectFlipUser(EG_ADAPTER *ad, struct elish_escape_direct_
         !EgMdssDirectIsSlotProtected((LONG)sl) &&
         InterlockedCompareExchange(&g_DfpInit, 0, 0) != 0 &&
         InterlockedCompareExchange(&g_DfpStop, 0, 0) == 0) {
-        /* 0x0558: prefer the caller's own per-process RenderSeq (DWM is decoupled from App
-         * batches); fall back to the adapter-wide sequence when the process is unknown. */
-        UINT targetFence;
-        BOOLEAN fenceDwm = FALSE;
-        UINT doneForFence;
-        if (curIsDwm && curLastSeq != 0) {
-            targetFence = (UINT)curLastSeq;
-            fenceDwm = TRUE;
-        } else {
-            targetFence = (UINT)InterlockedCompareExchange(&ad->RenderSeqSubmitted, 0, 0);
-        }
-        doneForFence = fenceDwm
-            ? (UINT)InterlockedCompareExchange(&g_DwmLastCompletedRenderSeq, 0, 0)
-            : (UINT)InterlockedCompareExchange(&ad->RenderSeqCompleted, 0, 0);
-        if ((LONG)(targetFence - doneForFence) > 0) {
+        UINT targetFence = (UINT)InterlockedCompareExchange(&ad->RenderSeqSubmitted, 0, 0);
+        if ((LONG)(targetFence - (UINT)InterlockedCompareExchange(&ad->RenderSeqCompleted, 0, 0)) > 0) {
             KIRQL dfpIrql;
             BOOLEAN wasPending = (InterlockedCompareExchange(&g_MdssDirectPending, 0, 0) != 0);
             EgDfpEnsureWriteLock();
@@ -3828,8 +3147,6 @@ static NTSTATUS EgMdssDirectFlipUser(EG_ADAPTER *ad, struct elish_escape_direct_
             g_DfpSlot = sl;
             g_DfpIova = iova;
             g_DfpFence = targetFence;
-            InterlockedExchange(&g_DfpFenceDwm, fenceDwm ? 1 : 0);
-            g_DfpDwmSubSeq = fenceDwm ? InterlockedCompareExchange(&g_DwmSubmitSeq, 0, 0) : 0;
             g_DfpEpoch = ad->Epoch;
             g_DfpPrimAddr = ad->PrimaryAddress;
             g_DfpProc = curProc;
@@ -3847,7 +3164,7 @@ static NTSTATUS EgMdssDirectFlipUser(EG_ADAPTER *ad, struct elish_escape_direct_
             InterlockedExchange(&g_MdssDirectPending, 1);
             InterlockedExchange(&g_MdssDirectMode, 1);
             if (!wasPending) {
-                InterlockedExchange(&g_MdssDirectPendHoldTicks, 0);
+                InterlockedExchange(&g_MdssDirectHoldTicks, 0);
             }
             KeSetEvent(&g_DfpWakeEvent, 0, FALSE);
             KeSetEvent(&g_MdssDirectLock, IO_NO_INCREMENT, FALSE);
@@ -3878,17 +3195,12 @@ static NTSTATUS EgMdssDirectFlipUser(EG_ADAPTER *ad, struct elish_escape_direct_
     if (w != ~0u && InterlockedCompareExchange(&g_MdssDirectArmed, 0, 0) != 0) {
         g_MdssDirectLatchedAddr = g_MdssDirectArmedAddr;
         EgPromoteArmedPresentIds(ad);
-        { LONG prevDwmSeq0559 = InterlockedCompareExchange(&g_MdssDirectArmedDwmSeq, 0, 0);
-          UINT prevDwmRen055I = (UINT)InterlockedCompareExchange(&g_MdssDirectArmedDwmRenderSeq, 0, 0);
-          if (prevDwmSeq0559 != 0) EgDwmNotifyCompositorFlip(prevDwmSeq0559, prevDwmRen055I); }
         InterlockedExchange(&g_MdssDirectArmed, 0);
         InterlockedExchange(&g_MdssDirectArmSeq, 0);
         EgMdssDirectClearSuperseded();
     }
     if (InterlockedCompareExchange(&g_DfpBusy, 1, 0) == 0) {
-        EgDirectFlipArmLocked(ad, sl, iova, ad->PrimaryAddress, FALSE, 0LL, curIsDwm,
-                              curIsDwm ? InterlockedCompareExchange(&g_DwmSubmitSeq, 0, 0) : 0,
-                              curIsDwm ? (UINT)curLastSeq : 0u);
+        EgDirectFlipArmLocked(ad, sl, iova, ad->PrimaryAddress, FALSE, 0LL);
         InterlockedExchange(&g_DfpBusy, 0);
     } else {
         /* 0x0547 (D-H9): Never report status=1 if DPU arm was skipped due to contention! */
@@ -3930,9 +3242,6 @@ static NTSTATUS EgMdssDirectPinUser(EG_ADAPTER *ad, struct elish_escape_direct_p
     LONG pinGen = 0;
     BOOLEAN hit = FALSE;
     EG_ALLOCATION *al = NULL;
-    BOOLEAN curFound = FALSE;               /* 0x0558: current process has an EG_PROCESS */
-    BOOLEAN curIsDwm = FALSE;               /* 0x0558: current process is the compositor */
-    LONG curLastSeq = 0;                    /* 0x0558: current process's LastSubmittedRenderSeq */
 
     q->status = 0;
     q->iova = 0;
@@ -3953,7 +3262,6 @@ static NTSTATUS EgMdssDirectPinUser(EG_ADAPTER *ad, struct elish_escape_direct_p
         q->size < EG_FB_SIZE || pages > EG_MDSS_DIRECT_L2_COUNT * 512u) {
         return STATUS_SUCCESS;
     }
-    curFound = EgProcCurrentSnapshot(&curIsDwm, &curLastSeq);
     DXGKARG_RELEASE_HANDLE pinRelHandle = NULL;
     {
         /* 0x0543/0x0545 (C8): WDDM 2.0+ forbids legacy DxgkCbGetHandleData. Keep relHandle alive
@@ -4138,20 +3446,8 @@ static NTSTATUS EgMdssDirectPinUser(EG_ADAPTER *ad, struct elish_escape_direct_p
     InterlockedExchange(&al->DirectSlot, (LONG)sl);
     InterlockedExchange(&al->DirectIova, (LONG)iova);
     /* 0x0544/0x0549: Snapshot cross-node RenderSeq submitted right before DPIN (ExecuteFlush completed)
-     * so MPO3 never scans out a buffer while the GPU is still rendering into it!
-     * 0x0558: snapshot the CALLING PROCESS's own LastSubmittedRenderSeq when known (DWM is no
-     * longer coupled to Edge/App submissions); fall back to the adapter-wide sequence when the
-     * process is unknown or has not submitted yet.  DirectDwm records which watermark applies. */
-    if (curFound && curLastSeq != 0) {
-        InterlockedExchange(&al->DirectFence, curLastSeq);
-        InterlockedExchange(&al->DirectDwm, curIsDwm ? 1 : 0);
-        InterlockedExchange(&al->DirectSubSeq,
-                            curIsDwm ? InterlockedCompareExchange(&g_DwmSubmitSeq, 0, 0) : 0);
-    } else {
-        InterlockedExchange(&al->DirectFence, InterlockedCompareExchange(&ad->RenderSeqSubmitted, 0, 0));
-        InterlockedExchange(&al->DirectDwm, 0);
-        InterlockedExchange(&al->DirectSubSeq, 0);
-    }
+     * so MPO3 never scans out a buffer while the GPU is still rendering into it! */
+    InterlockedExchange(&al->DirectFence, InterlockedCompareExchange(&ad->RenderSeqSubmitted, 0, 0));
     KeMemoryBarrier();
     InterlockedExchange(&al->DirectGen, pinGen);
     KeSetEvent(&g_MdssDirectLock, IO_NO_INCREMENT, FALSE);
@@ -4205,8 +3501,7 @@ static VOID EgMdssDirectReleaseSlot(LONG sl, LONG expectPinGen)
         InterlockedExchange(&g_MdssDirectArmed, 0);
         InterlockedExchange(&g_MdssDirectArmSeq, 0);
         InterlockedExchange(&g_MdssDirectArmedPidValid, 0);
-        InterlockedExchange(&g_MdssDirectArmHoldTicks, 0);
-        InterlockedExchange(&g_MdssDirectPendHoldTicks, 0);
+        InterlockedExchange(&g_MdssDirectHoldTicks, 0);
         g_MdssDirectArmedAddr = 0;
         g_MdssDirectLatchedAddr = 0;
         EgMdssDirectClearSuperseded();
@@ -5560,69 +4855,12 @@ static VOID EgPersistPanelScaling(ULONG stretchFill)
     }
 }
 
-/* 0x0559: high-resolution short sleep for the flip/present wait loops.  The 6S Pro display path
- * (disp.c:8775) explicitly forbids KeDelayExecutionThread on the 120/144 Hz path: the desktop
- * timer resolution is 15.625 ms, so a 0.5-1 ms request can sleep almost two frames.  We use one
- * shared EX_TIMER (EX_TIMER_HIGH_RESOLUTION, NoWakeTolerance = 0) + a notification event; the
- * timer is shared, so callers are serialized with a mutex.  PASSIVE_LEVEL only. */
-static volatile LONG g_HiWaitInit = 0;
-static KMUTEX        g_HiWaitMutex;
-static KEVENT        g_HiWaitEvent;
-static PEX_TIMER     g_HiWaitTimer = NULL;
-
-static VOID EgHiWaitTimerCb(PEX_TIMER Timer, PVOID Context)
-{
-    UNREFERENCED_PARAMETER(Timer);
-    UNREFERENCED_PARAMETER(Context);
-    KeSetEvent(&g_HiWaitEvent, IO_NO_INCREMENT, FALSE);
-}
-
-static VOID EgHiWaitInit(VOID)
-{
-    if (InterlockedCompareExchange(&g_HiWaitInit, 1, 0) == 0) {
-        KeInitializeMutex(&g_HiWaitMutex, 0);
-        KeInitializeEvent(&g_HiWaitEvent, NotificationEvent, FALSE);
-        g_HiWaitTimer = ExAllocateTimer(EgHiWaitTimerCb, NULL, EX_TIMER_HIGH_RESOLUTION);
-        if (g_HiWaitTimer == NULL) {
-            InterlockedExchange(&g_HiWaitInit, 0);   /* retry on a later call */
-        }
-    }
-}
-
-static VOID EgHiWaitUs(ULONG us)
-{
-    LARGE_INTEGER due;
-    EXT_SET_PARAMETERS tp;
-    if (us == 0u) {
-        us = 1u;
-    }
-    if (InterlockedCompareExchange(&g_HiWaitInit, 0, 0) == 0 && KeGetCurrentIrql() == PASSIVE_LEVEL) {
-        EgHiWaitInit();
-    }
-    if (g_HiWaitTimer == NULL || KeGetCurrentIrql() != PASSIVE_LEVEL) {
-        LARGE_INTEGER dl;
-        dl.QuadPart = -(LONGLONG)us * 10LL;
-        KeDelayExecutionThread(KernelMode, FALSE, &dl);
-        return;
-    }
-    if (!NT_SUCCESS(KeWaitForSingleObject(&g_HiWaitMutex, Executive, KernelMode, FALSE, NULL))) {
-        return;
-    }
-    ExInitializeSetTimerParameters(&tp);
-    tp.NoWakeTolerance = 0;
-    KeClearEvent(&g_HiWaitEvent);
-    ExSetTimer(g_HiWaitTimer, -(LONGLONG)us * 10LL, 0, &tp);
-    due.QuadPart = -((LONGLONG)us * 10LL + 20000LL);    /* + 2 ms safety net */
-    (VOID)KeWaitForSingleObject(&g_HiWaitEvent, Executive, KernelMode, FALSE, &due);
-    (VOID)ExCancelTimer(g_HiWaitTimer, NULL);
-    KeReleaseMutex(&g_HiWaitMutex, FALSE);
-}
-
 /* 0x054E: Bounded PASSIVE_LEVEL waiter for RenderSeqCompleted (syncobj/scanout/present sync). */
 static BOOLEAN EgWaitRenderSeq(EG_ADAPTER *ad, UINT targetSeq, ULONG timeoutMs)
 {
     LARGE_INTEGER qf = { 0 };
     ULONG64 startQpc, deadlineQpc;
+    LARGE_INTEGER delay;
 
     if (ad == NULL || targetSeq == 0u) {
         return TRUE;
@@ -5638,6 +4876,7 @@ static BOOLEAN EgWaitRenderSeq(EG_ADAPTER *ad, UINT targetSeq, ULONG timeoutMs)
     }
     startQpc = (ULONG64)KeQueryPerformanceCounter(&qf).QuadPart;
     deadlineQpc = startQpc + ((ULONG64)qf.QuadPart * (ULONG64)timeoutMs) / 1000ull;
+    delay.QuadPart = -5000LL; /* 0.5 ms */
     while (!ad->Hw.Broken) {
         UINT doneSeq = (UINT)InterlockedCompareExchange(&ad->RenderSeqCompleted, 0, 0);
         if ((LONG)(targetSeq - doneSeq) <= 0) {
@@ -5646,7 +4885,7 @@ static BOOLEAN EgWaitRenderSeq(EG_ADAPTER *ad, UINT targetSeq, ULONG timeoutMs)
         if ((ULONG64)KeQueryPerformanceCounter(NULL).QuadPart >= deadlineQpc) {
             return FALSE;
         }
-        EgHiWaitUs(500u);                   /* 0x0559: 500 us high-res step, no 15.6 ms sleep */
+        KeDelayExecutionThread(KernelMode, FALSE, &delay);
     }
     return FALSE;
 }
@@ -5675,7 +4914,6 @@ static ULONG EgDropQueueNode(EG_ADAPTER *a, UINT node, const CHAR *why, BOOLEAN 
 {
     KIRQL irql;
     ULONG n;
-    LONG dwmMaxSeq = 0;                     /* 0x0558: dropped compositor submissions are retired */
 
     if (node >= EG_NODE_COUNT) {
         node = 0u;
@@ -5684,9 +4922,6 @@ static ULONG EgDropQueueNode(EG_ADAPTER *a, UINT node, const CHAR *why, BOOLEAN 
     n = a->QueueTail[node] - a->QueueHead[node];
     while (a->QueueHead[node] != a->QueueTail[node]) {  // W3: free the dropped IB lists
         EG_SUBMIT *d = &a->Queue[node][a->QueueHead[node] % EG_QUEUE];
-        if (d->IsCompositor && (LONG)((LONG)d->RenderSeq - dwmMaxSeq) > 0) {
-            dwmMaxSeq = (LONG)d->RenderSeq;
-        }
         if (d->Ibs != NULL) {
             ExFreePoolWithTag(d->Ibs, EG_TAG);
             d->Ibs = NULL;
@@ -5694,9 +4929,6 @@ static ULONG EgDropQueueNode(EG_ADAPTER *a, UINT node, const CHAR *why, BOOLEAN 
         a->QueueHead[node]++;
     }
     KeReleaseSpinLock(&a->QueueLock, irql);
-    if (dwmMaxSeq != 0) {
-        EgDwmNoteCompleted(dwmMaxSeq);
-    }
     if (log) {
         EgLog(why, ((ULONG64)node << 32) | n);
     }
@@ -5836,30 +5068,6 @@ static VOID EgPerfWindow(EG_ADAPTER *a)
               ((ULONG64)((ULONG)g_MdssDirectUserFails & 0xFFFFu) << 24) |
               ((ULONG64)((ULONG)g_EflpFlips & 0xFFFFu) << 8) |
               ((ULONG)g_MdssDirectLastErr & 0xFFu));
-        EgLog("perf: wait_scan calls / alloc / waited / tmo",
-              ((ULONG64)((ULONG)g_WaitScanCalls & 0xFFFFu) << 48) |
-              ((ULONG64)((ULONG)g_WaitScanAllocs & 0xFFFFu) << 32) |
-              ((ULONG64)((ULONG)g_WaitScanWaited & 0xFFFFu) << 16) |
-              ((ULONG)g_WaitScanTimeouts & 0xFFFFu));
-        /* 0x0558: new compositor sync counters (16-bit fields each).  dwm_wait calls/waited/tmo
-         * are the DWM-handoff wait (EgWaitDwmComposeIdle); seq_delta is the accumulated positive
-         * (g_DwmLastFlipSubmitSeq - baseline) advance observed when the wait succeeded. */
-        EgLog("perf: dwm_wait calls / waited / tmo / seq_delta",
-              ((ULONG64)((ULONG)g_DwmWaitCalls & 0xFFFFu) << 48) |
-              ((ULONG64)((ULONG)g_DwmWaitWaited & 0xFFFFu) << 32) |
-              ((ULONG64)((ULONG)g_DwmWaitTimeouts & 0xFFFFu) << 16) |
-              ((ULONG)g_DwmWaitSeqDelta & 0xFFFFu));
-        EgLog("perf: dwm seq submit / flip / render / done",
-              ((ULONG64)((ULONG)g_DwmSubmitSeq & 0xFFFFu) << 48) |
-              ((ULONG64)((ULONG)g_DwmLastFlipSubmitSeq & 0xFFFFu) << 32) |
-              ((ULONG64)((ULONG)g_DwmLastRenderSeq & 0xFFFFu) << 16) |
-              ((ULONG)g_DwmLastCompletedRenderSeq & 0xFFFFu));
-        EgLog("perf: dwm mark / prod_wait / prod_tmo / ring0",
-              ((ULONG64)((ULONG)g_DwmPresentMarks & 0xFFFFu) << 48) |
-              ((ULONG64)((ULONG)g_DwmProduceWaits & 0xFFFFu) << 32) |
-              ((ULONG64)((ULONG)g_DwmProduceTmos & 0xFFFFu) << 16) |
-              ((ULONG)g_DwmLastRing0Fence & 0xFFFFu));
-        EgLog("perf: edge trial DPC queued / delivered", ((ULONG64)(ULONG)g_DfpWakeQueued << 32) | (ULONG)g_DfpWakeDelivered);
         EgLog("perf: dfp mpo imm / def / async / sup",
               ((ULONG64)((ULONG)g_DfpMpoImmediate & 0xFFFFu) << 48) |
               ((ULONG64)((ULONG)g_DfpMpoDeferred & 0xFFFFu) << 32) |
@@ -5869,47 +5077,6 @@ static VOID EgPerfWindow(EG_ADAPTER *a)
               ((ULONG64)((ULONG)g_DfpAsyncTimeouts & 0xFFFFu) << 32) |
               ((ULONG64)((ULONG)g_DfpLatchTimeouts & 0xFFFFu) << 16) |
               ((ULONG)g_MdssDirectSupCount & 0xFFFFu));
-        /* 0x0559: ring-safe diagnostics for the 0x0558 follow-up questions (cumulative). */
-        EgLog("perf: proc compositor pid / create / destroy",
-              ((ULONG64)(ULONG)g_CompositorPid << 32) |
-              ((ULONG64)((ULONG)g_CreateProcCalls & 0xFFFFu) << 16) |
-              ((ULONG)g_DestroyProcCalls & 0xFFFFu));
-        EgLog("perf: proc table used / full",
-              ((ULONG64)((ULONG)g_ProcTableUsed & 0xFFFFu) << 16) |
-              ((ULONG)g_ProcTableFull & 0xFFFFu));
-        EgLog("perf: dwm submits n0 / n1 / n2 / nondwm",
-              ((ULONG64)((ULONG)g_DwmSubmitsNode[0] & 0xFFFFu) << 48) |
-              ((ULONG64)((ULONG)g_DwmSubmitsNode[1] & 0xFFFFu) << 32) |
-              ((ULONG64)((ULONG)g_DwmSubmitsNode[2] & 0xFFFFu) << 16) |
-              ((ULONG)g_NonDwmGpuSubmits & 0xFFFFu));
-        EgLog("perf: wait_scan caller dwm / nondwm",
-              ((ULONG64)((ULONG)g_WaitScanCallerDwm & 0xFFFFu) << 16) |
-              ((ULONG)g_WaitScanCallerNonDwm & 0xFFFFu));
-        EgLog("perf: dfp imm fail fence / flip / vblank / job",
-              ((ULONG64)((ULONG)g_DfpImmFail[0] & 0xFFFFu) << 48) |
-              ((ULONG64)((ULONG)g_DfpImmFail[1] & 0xFFFFu) << 32) |
-              ((ULONG64)((ULONG)g_DfpImmFail[2] & 0xFFFFu) << 16) |
-              ((ULONG)g_DfpImmFail[3] & 0xFFFFu));
-        EgLog("perf: dfp imm fail busy / imm ok",
-              ((ULONG64)((ULONG)g_DfpImmFail[4] & 0xFFFFu) << 48) |
-              ((ULONG)g_DfpMpoImmediate & 0xFFFFu));
-        /* 0x055H: VBlank 160-line defer/bypass + Armed-while-Pending VSync promotions (cumulative). */
-        EgLog("perf: 055h vb_def / vb_byp / arm_while_pend",
-              ((ULONG64)((ULONG)g_DfpVblankDefers & 0xFFFFFu) << 40) |
-              ((ULONG64)((ULONG)g_DfpVblankBypasses & 0xFFFFFu) << 20) |
-              ((ULONG)g_VsyncArmedPromotedWhilePending & 0xFFFFFu));
-        /* 0x055I: Causal barrier hits (Node 2 overtaking Node 0) / mark_ok / dwm_tmo (cumulative). */
-        EgLog("perf: 055i causal_hits / mark_ok / dwm_tmo",
-              ((ULONG64)((ULONG)g_CausalBarrierHits & 0xFFFFFu) << 40) |
-              ((ULONG64)((ULONG)g_MarkRedirectOk & 0xFFFFFu) << 20) |
-              ((ULONG)g_DwmWaitTimeouts & 0xFFFFFu));
-        /* 0x055A: MARK_REDIRECTED handoff + 1.3 scanout/NC counters (cumulative). */
-        EgLog("perf: mark_redirect calls / ok / skipped",
-              ((ULONG64)((ULONG)g_MarkRedirectCalls & 0xFFFFFu) << 40) |
-              ((ULONG64)((ULONG)g_MarkRedirectOk & 0xFFFFFu) << 20) |
-              ((ULONG)g_MarkRedirectSkipped & 0xFFFFFu));
-        EgLog("perf: scanout allocs / nc ptes",
-              ((ULONG64)(ULONG)g_ScanoutAllocs << 32) | (ULONG)g_ScanoutNcPtes);
         EgLog("perf: smmu hw-switches / cpu-drains",
               ((ULONG64)hw->WinHwSwitches << 32) | hw->WinCpuDrains);
         EgLog("perf: smmu slot hits / misses",
@@ -6356,12 +5523,6 @@ static ULONG EgDrainInflightEx(EG_ADAPTER *a, BOOLEAN waitAll, BOOLEAN discard, 
                 a->WinCompleted++;
                 completed++;
             }
-            /* 0x0558: retire the compositor's OWN completion watermark as soon as this exact
-             * DWM submission leaves the inflight ring (reported, discarded or epoch-dropped),
-             * without waiting for older/later App RenderSeqs.  Only the integer is stored. */
-            if (e->IsCompositor) {
-                EgDwmNoteCompleted((LONG)e->RenderSeq);
-            }
         }
         a->InflightHead++;
         EgAdvanceRenderSeqCompleted(a);
@@ -6471,55 +5632,34 @@ static VOID EgCompleteOnce(EG_ADAPTER *a)
             continue;
         }
         KeAcquireSpinLock(&a->QueueLock, &irql);
-        /* 0x055E/0x055I (R4): 3-level priority picker with App->DWM causal barrier.
-         * Strictly FIFO within each node so per-node SubmissionFenceId monotonicity holds:
-         * - P0: Node 1 (Copy/Paging), burst up to 4 so VidMm never stalls;
-         * - Causal Barrier: if Node 2 head is already handed to DWM (RenderSeq <= wm),
-         *   dispatch Node 2 ahead of Node 0 so DWM never samples an unfinished App BO;
-         * - P1: Node 0 (DWM 3D), burst up to 4 ahead of non-causal Node 2 pre-rendering;
-         * - P2: Node 2 (App 3D Async). */
-        {
-            BOOLEAN node2HasCausalWork = FALSE;
-            if (a->QueueHead[2] != a->QueueTail[2]) {
-                LONG wm = InterlockedCompareExchange(&g_RedirectedProducerWatermark, 0, 0);
-                if (wm != 0) {
-                    UINT n2HeadSeq = a->Queue[2][a->QueueHead[2] % EG_QUEUE].RenderSeq;
-                    if ((LONG)((UINT)wm - n2HeadSeq) >= 0) {
-                        node2HasCausalWork = TRUE;
-                    }
+        /* 0x0549: Priority-fair 3-node picker (strictly FIFO within each node so per-node
+         * SubmissionFenceId monotonicity is mathematically guaranteed):
+         * - Give Node 1 (Copy/Paging) priority up to 4 consecutive ops so VidMm never stalls,
+         * - Round-robin Node 0 (3D) and Node 2 (3D Async). */
+        if (a->QueueHead[1] != a->QueueTail[1] &&
+            (a->PagingBurst < 4u ||
+             (a->QueueHead[0] == a->QueueTail[0] && a->QueueHead[2] == a->QueueTail[2]))) {
+            s = a->Queue[1][a->QueueHead[1] % EG_QUEUE];
+            a->QueueHead[1]++;
+            a->PagingBurst++;
+            have = TRUE;
+        } else {
+            static const UINT kRenderOrder[2] = { 0u, 2u };
+            UINT pickIdx;
+            a->PagingBurst = 0u;
+            for (pickIdx = 0u; pickIdx < 2u; pickIdx++) {
+                UINT cand = kRenderOrder[(a->NodePickCursor + pickIdx) & 1u];
+                if (a->QueueHead[cand] != a->QueueTail[cand]) {
+                    s = a->Queue[cand][a->QueueHead[cand] % EG_QUEUE];
+                    a->QueueHead[cand]++;
+                    a->NodePickCursor = (a->NodePickCursor + pickIdx + 1u) & 1u;
+                    have = TRUE;
+                    break;
                 }
             }
-            if (a->QueueHead[1] != a->QueueTail[1] &&
-                (a->PagingBurst < 4u ||
-                 (a->QueueHead[0] == a->QueueTail[0] && a->QueueHead[2] == a->QueueTail[2]))) {
+            if (!have && a->QueueHead[1] != a->QueueTail[1]) {
                 s = a->Queue[1][a->QueueHead[1] % EG_QUEUE];
                 a->QueueHead[1]++;
-                a->PagingBurst++;
-                have = TRUE;
-            } else if (node2HasCausalWork) {
-                s = a->Queue[2][a->QueueHead[2] % EG_QUEUE];
-                a->QueueHead[2]++;
-                a->PagingBurst = 0u;
-                a->DwmBurst = 0u;
-                InterlockedIncrement(&g_CausalBarrierHits);
-                have = TRUE;
-            } else if (a->QueueHead[0] != a->QueueTail[0] &&
-                       (a->DwmBurst < 4u || a->QueueHead[2] == a->QueueTail[2])) {
-                s = a->Queue[0][a->QueueHead[0] % EG_QUEUE];
-                a->QueueHead[0]++;
-                a->PagingBurst = 0u;
-                a->DwmBurst++;
-                have = TRUE;
-            } else if (a->QueueHead[2] != a->QueueTail[2]) {
-                s = a->Queue[2][a->QueueHead[2] % EG_QUEUE];
-                a->QueueHead[2]++;
-                a->PagingBurst = 0u;
-                a->DwmBurst = 0u;
-                have = TRUE;
-            } else if (a->QueueHead[1] != a->QueueTail[1]) {
-                s = a->Queue[1][a->QueueHead[1] % EG_QUEUE];
-                a->QueueHead[1]++;
-                a->DwmBurst = 0u;
                 have = TRUE;
             }
         }
@@ -6667,7 +5807,6 @@ static VOID EgCompleteOnce(EG_ADAPTER *a)
                 slot->SubmitTime = s.Time;
                 slot->QpcStart = qpc0;
                 slot->Ibs = s.Ibs;
-                slot->IsCompositor = s.IsCompositor;   /* 0x0558: integer flag only, no pointer */
                 a->InflightTail++;
                 talk = InterlockedIncrement(&a->Completions) <= 16;
                 if (talk) {
@@ -6684,17 +5823,6 @@ static VOID EgCompleteOnce(EG_ADAPTER *a)
         if (s.Ibs != NULL) {
             ExFreePoolWithTag(s.Ibs, EG_TAG);
             s.Ibs = NULL;
-        }
-        /* 0x0558: this submission left the queue through the software fallback (or was dropped
-         * by an epoch change / duplicate fence); it will never run on the GPU, so retire the
-         * compositor watermark for it here. */
-        if (s.IsCompositor && !s.Virtual && a->InflightHead != a->InflightTail) {
-            /* Keep the DWM watermark ordered: retire older in-flight GPU work before letting a
-             * software-only DWM submission push the watermark ahead of it. */
-            (VOID)EgDrainInflight(a, TRUE, FALSE);
-        }
-        if (s.IsCompositor) {
-            EgDwmNoteCompleted((LONG)s.RenderSeq);
         }
         talk = InterlockedIncrement(&a->Completions) <= 16;
         if (a->Epoch != epoch || (s.Node < EG_NODE_COUNT && a->NodeEpoch[s.Node] != a->NodeSeenEpoch[s.Node])) {
@@ -6793,41 +5921,11 @@ static VOID EgQueueSubmit(EG_ADAPTER *a, const EG_SUBMIT *s)
     KeAcquireSpinLock(&a->QueueLock, &irql);
     if (a->QueueTail[node] - a->QueueHead[node] < EG_QUEUE) {
         EG_SUBMIT *dst = &a->Queue[node][a->QueueTail[node] % EG_QUEUE];
-        EG_PROCESS *owner = s->OwnerProc;   /* 0x0558: synchronous use only, never retained */
-        BOOLEAN ownerIsDwm = (owner != NULL && owner->IsCompositor) ? TRUE : FALSE;
-        UINT rs;
         *dst = *s;
         dst->Node = node;
         dst->Time = KeQueryInterruptTime();
         dst->RenderSeq = (UINT)InterlockedIncrement(&a->RenderSeqSubmitted);
-        rs = dst->RenderSeq;
-        dst->IsCompositor = ownerIsDwm;
-        dst->OwnerProc = NULL;              /* 0x0558: the queued copy must NOT hold the EG_PROCESS* */
         a->QueueTail[node]++;
-        /* 0x0558: publish the submitting process's own RenderSeq (1.1) and, for DWM's real GPU
-         * submissions (IbCount > 0), the compositor submit state (1.2 mark A).  Interlocked
-         * writes to globals only; no nested lock, the queue entry is already complete. */
-        /* 0x0559: only a submission that actually carries GPU work (IbCount > 0) may advance the
-         * per-process fence snapshot.  A pure-fence / empty submission must not raise DirectFence
-         * above the last real GPU batch (that could let a direct flip latch too early). */
-        if (owner != NULL && s->IbCount > 0u) {
-            InterlockedExchange(&owner->LastSubmittedRenderSeq, (LONG)rs);
-        }
-        if (s->IbCount > 0u) {
-            if (ownerIsDwm) {
-                LONG ns;
-                InterlockedIncrement(&g_DwmSubmitsNode[node]);
-                InterlockedExchange(&g_DwmLastRenderSeq, (LONG)rs);
-                ns = InterlockedIncrement(&g_DwmSubmitSeq);
-                if (ns == 0) {
-                    (VOID)InterlockedIncrement(&g_DwmSubmitSeq);    /* never publish sequence 0 */
-                }
-                InterlockedExchange64(&g_DwmLastSubmitQpc, KeQueryPerformanceCounter(NULL).QuadPart);
-                InterlockedExchange(&g_DwmLastRing0Fence, (LONG)rs); /* RenderSeq surrogate for ring0 fence */
-            } else {
-                InterlockedIncrement(&g_NonDwmGpuSubmits);
-            }
-        }
     } else {
         InterlockedExchange(&a->Overflow[node], 1);
         if (s->Ibs != NULL) {               // W3: not queued, so not run: free it here
@@ -6881,7 +5979,7 @@ static BOOLEAN EgPtePhysical(const DXGK_PTE *p, ULONG64 *pa)
     return *pa != 0 && *pa < 0x1000000000ull;      // 36 bits: bank 1 after EgHwAttach
 }
 
-static ULONG64 EgEncodePte(EG_ADAPTER *a, const DXGK_PTE *p, UINT level, BOOLEAN forceNc)
+static ULONG64 EgEncodePte(EG_ADAPTER *a, const DXGK_PTE *p, UINT level)
 {
     ULONG64 pa;
 
@@ -6905,8 +6003,7 @@ static ULONG64 EgEncodePte(EG_ADAPTER *a, const DXGK_PTE *p, UINT level, BOOLEAN
     }
     /* 0x054A: Separate MAIR0[0]=0x44 (NC) for uncached Segment 0 pages from MAIR0[1]=0xF4 (IOMMU_LLC). */
     {
-        /* 0x055A (1.3): scanout allocations force NC (MAIR0[0]=0x44) to match DPU6 CB7's NC read. */
-        ULONG64 attr = (forceNc || (p->Segment == 0u && !p->CacheCoherent)) ? 0ull : EG_PTE_ATTR_LLC;
+        ULONG64 attr = (p->Segment == 0u && !p->CacheCoherent) ? 0ull : EG_PTE_ATTR_LLC;
         return pa | EG_PTE_PAGE | attr | EG_PTE_SH_OS | EG_PTE_AF | EG_PTE_NG | EG_PTE_AP_UNPRIV |
                (p->ReadOnly ? EG_PTE_AP_RO : 0) | (p->NoExecute ? EG_PTE_XN : 0);
     }
@@ -7071,9 +6168,6 @@ static VOID EgLatchMpoPresentIds(EG_ADAPTER *a)
 static LONGLONG EgVsyncLatchedAddress(EG_ADAPTER *a)
 {
     LONGLONG latched;
-    BOOLEAN isPending;
-    BOOLEAN hadArmed = FALSE;
-
     if (InterlockedCompareExchange(&a->PowerSuspended, 0, 0) != 0) {
         EgLatchMpoPresentIds(a);
         return a->PrimaryAddress;
@@ -7084,72 +6178,49 @@ static LONGLONG EgVsyncLatchedAddress(EG_ADAPTER *a)
         }
         return a->PrimaryAddress;
     }
-
-    isPending = (InterlockedCompareExchange(&g_MdssDirectPending, 0, 0) != 0) ? TRUE : FALSE;
-
-    /* 0x055H (Defense 2): ALWAYS evaluate already-armed hardware flip BEFORE checking
-     * software-queued g_MdssDirectPending (6S Pro disp_flip_sync.h A740_SCAN_SLOT parity). */
-    if (InterlockedCompareExchange(&g_MdssDirectArmed, 0, 0) != 0) {
-        LONG aseq = InterlockedCompareExchange(&g_MdssDirectArmSeq, 0, 0);
-        ULONG armMask = (ULONG)InterlockedCompareExchange(&g_MdssDirectArmedFlushMask, 0, 0);
-        ULONG armFrame = (ULONG)InterlockedCompareExchange(&g_MdssDirectArmedFrame, 0, 0);
-        hadArmed = TRUE;
-        if (EgDpuIsFlipLatched(armMask, armFrame)) {
-            if (aseq == 0 || InterlockedCompareExchange(&g_MdssDirectArmSeq, 0, aseq) == aseq) {
-                LONG armedDwm = InterlockedCompareExchange(&g_MdssDirectArmedDwm, 0, 0);
-                LONG armedDwmSeq = InterlockedCompareExchange(&g_MdssDirectArmedDwmSeq, 0, 0);
-                UINT armedDwmRen = (UINT)InterlockedCompareExchange(&g_MdssDirectArmedDwmRenderSeq, 0, 0);
-                g_MdssDirectLatchedAddr = g_MdssDirectArmedAddr;
-                EgPromoteArmedPresentIds(a);
-                InterlockedExchange(&g_MdssDirectArmed, 0);
-                InterlockedExchange(&g_MdssDirectArmHoldTicks, 0);
-                EgMdssDirectClearSuperseded();
-                if (isPending) {
-                    InterlockedIncrement(&g_VsyncArmedPromotedWhilePending);
-                }
-                if (armedDwm != 0) {
-                    EgDwmNotifyCompositorFlip(armedDwmSeq, armedDwmRen);
-                }
-                if (InterlockedCompareExchange(&g_DfpHasJob, 0, 0) != 0) {
-                    if (KeGetCurrentIrql() <= DISPATCH_LEVEL) {
-                        KeSetEvent(&g_DfpWakeEvent, 0, FALSE);
-                    } else if (KeInsertQueueDpc(&g_DfpWakeDpc, NULL, NULL)) {
-                        InterlockedIncrement(&g_DfpWakeQueued);
-                    }
-                }
-            }
-        } else {
-            if (InterlockedIncrement(&g_MdssDirectArmHoldTicks) > 16) {
-                if (aseq == 0 || InterlockedCompareExchange(&g_MdssDirectArmSeq, 0, aseq) == aseq) {
-                    InterlockedExchange(&g_MdssDirectArmed, 0);
-                    InterlockedExchange(&g_MdssDirectArmHoldTicks, 0);
-                    EgMdssDirectClearSuperseded();
-                }
-            }
-        }
-    } else {
-        InterlockedExchange(&g_MdssDirectArmHoldTicks, 0);
-    }
-
     if (InterlockedCompareExchange(&g_MdssDirectPending, 0, 0) != 0) {
-        if (InterlockedIncrement(&g_MdssDirectPendHoldTicks) > 24) {
+        /* 0x0545/0x0547 (C4/D-C8): Never falsely promote PresentId on timeout; on 24-tick (~200 ms)
+         * unstick, cancel any wedged g_DfpHasJob too so worker never fires a stale flip later. */
+        if (InterlockedIncrement(&g_MdssDirectHoldTicks) > 24) {
             KIRQL dfpIrql;
-            BOOLEAN dfpLocked = EgDfpLockSafe(&dfpIrql);
+            EgDfpEnsureWriteLock();
+            KeAcquireSpinLock(&g_DfpWriteLock, &dfpIrql);
             EgDfpSeqBegin();
             (VOID)EgDfpNextJobId();
             InterlockedExchange(&g_DfpHasJob, 0);
             g_MdssDirectQueuedSlot = -1;
             InterlockedExchange(&g_MdssDirectPending, 0);
             EgDfpSeqEnd();
-            EgDfpUnlockSafe(dfpLocked, dfpIrql);
-            InterlockedExchange(&g_MdssDirectPendHoldTicks, 0);
+            KeReleaseSpinLock(&g_DfpWriteLock, dfpIrql);
+            InterlockedExchange(&g_MdssDirectHoldTicks, 0);
         }
         return g_MdssDirectLatchedAddr;
     }
-    InterlockedExchange(&g_MdssDirectPendHoldTicks, 0);
-
-    if (hadArmed) {
-        return g_MdssDirectLatchedAddr;
+    if (InterlockedCompareExchange(&g_MdssDirectArmed, 0, 0) != 0) {
+        LONG aseq = InterlockedCompareExchange(&g_MdssDirectArmSeq, 0, 0);
+        ULONG armMask = (ULONG)InterlockedCompareExchange(&g_MdssDirectArmedFlushMask, 0, 0);
+        ULONG armFrame = (ULONG)InterlockedCompareExchange(&g_MdssDirectArmedFrame, 0, 0);
+        if (EgDpuIsFlipLatched(armMask, armFrame)) {
+            /* 0x0547 (D-C8): CAS on armSeq so VSync never clears/promotes a newer flip N+1. */
+            if (aseq == 0 || InterlockedCompareExchange(&g_MdssDirectArmSeq, 0, aseq) == aseq) {
+                g_MdssDirectLatchedAddr = g_MdssDirectArmedAddr;
+                EgPromoteArmedPresentIds(a);
+                InterlockedExchange(&g_MdssDirectArmed, 0);
+                InterlockedExchange(&g_MdssDirectHoldTicks, 0);
+                EgMdssDirectClearSuperseded();
+            }
+        } else {
+            /* 0x0545/0x0547 (C4/D-C8): Emergency 16-tick (~133 ms) unstick without falsely advancing
+             * MpoLatchedPresentIds; also release superseded slot pins so CB7 never exhausts. */
+            if (InterlockedIncrement(&g_MdssDirectHoldTicks) > 16) {
+                if (aseq == 0 || InterlockedCompareExchange(&g_MdssDirectArmSeq, 0, aseq) == aseq) {
+                    InterlockedExchange(&g_MdssDirectArmed, 0);
+                    InterlockedExchange(&g_MdssDirectHoldTicks, 0);
+                    EgMdssDirectClearSuperseded();
+                }
+            }
+            return g_MdssDirectLatchedAddr;
+        }
     }
     latched = g_MdssDirectLatchedAddr;
     if (latched == 0) {
@@ -7159,20 +6230,20 @@ static LONGLONG EgVsyncLatchedAddress(EG_ADAPTER *a)
         return a->PrimaryAddress;
     }
     if (latched != a->PrimaryAddress) {
-        if (InterlockedIncrement(&g_MdssDirectArmHoldTicks) > 16) {
+        if (InterlockedIncrement(&g_MdssDirectHoldTicks) > 16) {
             if (!EgFlipPending()) {
                 g_MdssDirectLatchedAddr = a->PrimaryAddress;
                 EgLatchMpoPresentIds(a);
-                InterlockedExchange(&g_MdssDirectArmHoldTicks, 0);
+                InterlockedExchange(&g_MdssDirectHoldTicks, 0);
                 return a->PrimaryAddress;
             }
-            InterlockedExchange(&g_MdssDirectArmHoldTicks, 0);
+            InterlockedExchange(&g_MdssDirectHoldTicks, 0);
         }
     } else {
         if (!EgFlipPending()) {
             EgLatchMpoPresentIds(a);
         }
-        InterlockedExchange(&g_MdssDirectArmHoldTicks, 0);
+        InterlockedExchange(&g_MdssDirectHoldTicks, 0);
     }
     return latched;
 }
@@ -8760,8 +7831,7 @@ static NTSTATUS APIENTRY EgSetVidPnSourceAddress(HANDLE hAdapter, const DXGKARG_
     InterlockedExchange(&g_MdssDirectArmed, 0);
     InterlockedExchange(&g_MdssDirectArmSeq, 0);
     InterlockedExchange(&g_MdssDirectArmedPidValid, 0);
-    InterlockedExchange(&g_MdssDirectArmHoldTicks, 0);
-    InterlockedExchange(&g_MdssDirectPendHoldTicks, 0);
+    InterlockedExchange(&g_MdssDirectHoldTicks, 0);
     g_MdssDirectArmedAddr = 0;
     g_MdssDirectLatchedAddr = 0;
     g_MdssDirectActiveSlot = -1;
@@ -8820,8 +7890,7 @@ static NTSTATUS APIENTRY EgSetVidPnSourceVisibility(HANDLE hAdapter, const DXGKA
         LONG prev = InterlockedExchange(&a->Visible, p->Visible ? 1 : 0);
         EgLog("disp: source visible", p->Visible);
         if (p->Visible) {
-            InterlockedExchange(&g_MdssDirectArmHoldTicks, 0);
-            InterlockedExchange(&g_MdssDirectPendHoldTicks, 0);
+            InterlockedExchange(&g_MdssDirectHoldTicks, 0);
             if (InterlockedExchange(&g_DisplayBlank, 0) != 0 &&
                 InterlockedCompareExchange(&a->Tgt0Detached, 0, 0) == 0) {
                 EgBlSetPower(1u);
@@ -9751,8 +8820,7 @@ static NTSTATUS APIENTRY EgSetPowerState(PVOID ctx, ULONG uid, DEVICE_POWER_STAT
                 InterlockedExchange(&g_MdssDirectArmed, 0);
                 InterlockedExchange(&g_MdssDirectArmSeq, 0);
                 InterlockedExchange(&g_MdssDirectArmedPidValid, 0);
-                InterlockedExchange(&g_MdssDirectArmHoldTicks, 0);
-                InterlockedExchange(&g_MdssDirectPendHoldTicks, 0);
+                InterlockedExchange(&g_MdssDirectHoldTicks, 0);
                 g_MdssDirectArmedAddr = 0;
                 g_MdssDirectLatchedAddr = 0;
                 if (a != NULL) {
@@ -9785,8 +8853,7 @@ static NTSTATUS APIENTRY EgSetPowerState(PVOID ctx, ULONG uid, DEVICE_POWER_STAT
                 EgMdssSmmuEnsureActive();
             }
             InterlockedExchange(&g_MdssDirectArmed, 0);
-            InterlockedExchange(&g_MdssDirectArmHoldTicks, 0);
-            InterlockedExchange(&g_MdssDirectPendHoldTicks, 0);
+            InterlockedExchange(&g_MdssDirectHoldTicks, 0);
             if (a != NULL) {
                 InterlockedExchange(&a->PowerSuspended, 0);
                 InterlockedExchange(&a->CopiedSeq, a->PrimarySeq - 1);
@@ -10354,7 +9421,7 @@ static NTSTATUS EgQueryAdapterInfoInner(HANDLE hAdapter, const DXGKARG_QUERYADAP
         d->Size = EG_APERTURE_SIZE;
         d->CommitLimit = EgComputeSharedGpuCommitLimit();
         o->NbSegment = 1;
-        o->PagingBufferSegmentId = 0; /* 0x055F: match 6S Pro ddi.c (system memory, CacheCoherent stays 0) */
+        o->PagingBufferSegmentId = EG_APERTURE_ID;
         o->PagingBufferSize = EG_PAGING_BUF_SIZE;
         o->PagingBufferPrivateDataSize = 0;
         return STATUS_SUCCESS;
@@ -10392,7 +9459,7 @@ static NTSTATUS EgQueryAdapterInfoInner(HANDLE hAdapter, const DXGKARG_QUERYADAP
         d->Size = EG_APERTURE_SIZE;
         d->CommitLimit = EgComputeSharedGpuCommitLimit();
         o->NbSegment = 1;
-        o->PagingBufferSegmentId = 0; /* 0x055F: match 6S Pro ddi.c (system memory, CacheCoherent stays 0) */
+        o->PagingBufferSegmentId = EG_APERTURE_ID;
         o->PagingBufferSize = EG_PAGING_BUF_SIZE;
         o->PagingBufferPrivateDataSize = 0;
         EgLog("qai segment4 described", d->Flags.Value);
@@ -10409,7 +9476,6 @@ static NTSTATUS EgQueryAdapterInfoInner(HANDLE hAdapter, const DXGKARG_QUERYADAP
         c->NoExecuteMemorySupported = 1;
         c->ExplicitPageTableInvalidation = 1;
         c->InvalidTlbEntriesNotCached = 1;
-        c->ZeroInPteSupported = 1; /* 0x055F: match 6S Pro ddi.c (EgEncodePte returns 0 for !Valid) */
         c->PageTableUpdateMode = DXGK_PAGETABLEUPDATE_CPU_VIRTUAL;
         c->VirtualAddressBitCount = EG_VA_BITS;
         c->LeafPageTableSizeFor64KPagesInBytes = 256;   // 2 MB / 64 KB * 8
@@ -10427,8 +9493,8 @@ static NTSTATUS EgQueryAdapterInfoInner(HANDLE hAdapter, const DXGKARG_QUERYADAP
         }
         RtlZeroMemory(d, sizeof(*d));
         d->PageTableIndexBitCount = 9;                  // 512 entries at every level
-        d->PageTableSegmentId = 0; /* 0x055F: match 6S Pro ddi.c */
-        d->PagingProcessPageTableSegmentId = 0; /* 0x055F: match 6S Pro ddi.c */
+        d->PageTableSegmentId = EG_APERTURE_ID;
+        d->PagingProcessPageTableSegmentId = EG_APERTURE_ID;
         d->PageTableSizeInBytes = 4096;
         d->PageTableAlignmentInBytes = 4096;
         EgLog("qai level desc", in->LevelIndex);
@@ -10623,7 +9689,6 @@ static VOID APIENTRY EgSetRootPageTable(HANDLE hAdapter, const DXGKARG_SETROOTPA
 static NTSTATUS APIENTRY EgCreateProcess(PVOID ctx, DXGKARG_CREATEPROCESS *a)
 {
     EG_TRACE("ddi CreateProcess");
-    InterlockedIncrement(&g_CreateProcCalls);
     EG_PROCESS *p = ExAllocatePool2(POOL_FLAG_NON_PAGED, sizeof(EG_PROCESS), EG_TAG);
 
     UNREFERENCED_PARAMETER(ctx);
@@ -10633,30 +9698,17 @@ static NTSTATUS APIENTRY EgCreateProcess(PVOID ctx, DXGKARG_CREATEPROCESS *a)
     p->hDxgkProcess = a->hDxgkProcess;
     p->PagingGen = 1;
     p->OwnerEProc = (KeGetCurrentIrql() == PASSIVE_LEVEL) ? PsGetCurrentProcess() : NULL;
-    /* 0x0558: per-process RenderSeq + exact compositor identification (dwm.exe only). */
-    p->ProcessId = (ULONG)(ULONG_PTR)PsGetCurrentProcessId();
-    p->IsCompositor = EgIsDwmImage(p->OwnerEProc);
-    p->LastSubmittedRenderSeq = 0;
-    EgProcTableAdd(p);
     a->hKmdProcess = p;
     EgLog("create process, flags", a->Flags.Value);
-    if (p->IsCompositor) {
-        InterlockedExchange(&g_CompositorPid, (LONG)p->ProcessId);
-        EgLog("0x0558: compositor process registered (dwm), pid", p->ProcessId);
-    }
     return STATUS_SUCCESS;
 }
 
 static NTSTATUS APIENTRY EgDestroyProcess(PVOID ctx, HANDLE hKmdProcess)
 {
     EG_TRACE("ddi DestroyProcess");
-    InterlockedIncrement(&g_DestroyProcCalls);
     UNREFERENCED_PARAMETER(ctx);
     if (hKmdProcess != NULL) {
         EG_PROCESS *p = (EG_PROCESS *)hKmdProcess;
-        /* 0x0558: drop the registry entry under its spinlock BEFORE the pool is freed, so a
-         * concurrent current-process lookup can never dereference a freed EG_PROCESS. */
-        EgProcTableRemove(p);
         /* 0x0545 (C9): Release any CB7 pinned slots/MDLs owned by an exiting user process. */
         if (p->OwnerEProc != NULL && p->OwnerEProc != PsInitialSystemProcess &&
             KeGetCurrentIrql() == PASSIVE_LEVEL) {
@@ -10878,14 +9930,6 @@ static NTSTATUS APIENTRY EgCreateAllocation(HANDLE hAdapter, DXGKARG_CREATEALLOC
             al->Rotation = tp.rotation;
             al->IsTopaz  = TRUE;
             al->IsVidMmBo = tp.is_vidmm_bo ? TRUE : FALSE;
-            /* 0x0558: remember allocations created by the compositor (MPO layer DWM tagging). */
-            al->IsDwmOwned = EgProcCurrentIsCompositor();
-            /* 0x055A (1.3): primary / present / displayable linear allocations are scanout: their
-             * leaf PTEs must be NC so GPU writes bypass the LLC the DPU6 CB7 read does not see. */
-            al->IsScanout = (((tp.flags & (TOPAZGPU_ALLOC_F_PRIMARY | TOPAZGPU_ALLOC_F_PRESENT)) != 0u) ||
-                             tp.kind == TOPAZGPU_ALLOC_SHAREDPRIMARY || tp.kind == TOPAZGPU_ALLOC_GDI ||
-                             EgScanoutHintActive()) ? TRUE : FALSE;
-            if (al->IsScanout) { InterlockedIncrement(&g_ScanoutAllocs); }
             al->Resident = 1;
             if (raw_tp != NULL) {
                 al->Topaz = *raw_tp;
@@ -10941,9 +9985,6 @@ static NTSTATUS APIENTRY EgCreateAllocation(HANDLE hAdapter, DXGKARG_CREATEALLOC
         al->Size = (size + PAGE_SIZE - 1) & ~((SIZE_T)PAGE_SIZE - 1);
         al->Refs = 1;
         al->Magic = EG_ALLOC_MAGIC;
-        al->IsDwmOwned = EgProcCurrentIsCompositor();   /* 0x0558: compositor-created allocation */
-        al->IsScanout = EgScanoutHintActive();          /* 0x055A (1.3): UMD SCANOUT_HINT window */
-        if (al->IsScanout) { InterlockedIncrement(&g_ScanoutAllocs); }
         // D1b: standard allocations carry their geometry (EG_STDALLOC).
         if (info->PrivateDriverDataSize >= sizeof(EG_STDALLOC) &&
             ((const EG_STDALLOC *)info->pPrivateDriverData)->Magic == EG_STDALLOC_MAGIC) {
@@ -10976,8 +10017,6 @@ static NTSTATUS APIENTRY EgCreateAllocation(HANDLE hAdapter, DXGKARG_CREATEALLOC
             al->NoCopy = (pi->flags & 1u) ? TRUE : FALSE;
             al->Rotation = (info->PrivateDriverDataSize >= sizeof(struct elish_primary_info) && pi->version >= 2 &&
                             pi->rotation >= 1 && pi->rotation <= 4) ? pi->rotation : (ULONG)D3DDDI_ROTATION_IDENTITY;
-            al->IsScanout = TRUE;                       /* 0x055A (1.3): UMD runtime primary */
-            InterlockedIncrement(&g_ScanoutAllocs);
             {
                 static volatile LONG plogged;
                 if (InterlockedIncrement(&plogged) <= 8) {
@@ -11294,18 +10333,12 @@ static NTSTATUS APIENTRY EgPatch(HANDLE hAdapter, const DXGKARG_PATCH *a)
 
 static NTSTATUS APIENTRY EgSubmitCommand(HANDLE hAdapter, const DXGKARG_SUBMITCOMMAND *a)
 {
-    /* 0x0558: MultiEngineAware = 1 (EgQueryAdapterInfoInner), so the union member is hContext:
-     * a->hContext is the EG_CONTEXT* returned by EgCreateContext, exactly as in the Virtual DDI.
-     * The owning EG_PROCESS is used synchronously by EgQueueSubmit only. */
-    EG_CONTEXT *c = (EG_CONTEXT *)a->hContext;
-    EG_PROCESS *p = (c != NULL && c->Device != NULL) ? c->Device->Process : NULL;
     EG_SUBMIT s;
 
     RtlZeroMemory(&s, sizeof(s));
     s.Fence = a->SubmissionFenceId;
     s.Node = (a->NodeOrdinal < EG_NODE_COUNT) ? a->NodeOrdinal : 0u;
     s.RingId = (s.Node == 1u) ? 0u : ((s.Node == 2u) ? 3u : 2u);
-    s.OwnerProc = p;                        /* 0x0558: synchronous only, cleared in the queue copy */
     EgQueueSubmit((EG_ADAPTER *)hAdapter, &s);
     return STATUS_SUCCESS;
 }
@@ -11320,7 +10353,6 @@ static NTSTATUS APIENTRY EgSubmitCommandVirtual(HANDLE hAdapter, const DXGKARG_S
     s.Fence = a->SubmissionFenceId;
     s.Node = (c != NULL && c->Node < EG_NODE_COUNT) ? c->Node : 0u;
     s.Virtual = TRUE;
-    s.OwnerProc = p;                        /* 0x0558: p = c->Device->Process (synchronous only) */
     s.Va = a->DmaBufferVirtualAddress;
     s.Size = a->DmaBufferSize;
     if ((c != NULL && c->Flags.SystemContext) || s.Node == 1u) {
@@ -11407,22 +10439,9 @@ static NTSTATUS APIENTRY EgBuildPagingBuffer(HANDLE hAdapter, DXGKARG_BUILDPAGIN
             return STATUS_SUCCESS;
         }
         BOOLEAN needInv = FALSE;
-        /* 0x055A (1.3): leaf PTEs of a scanout allocation -> NC (was LLC). */
-        EG_ALLOCATION *scanAl = (u->hAllocation != NULL) ? EgAsAlloc(u->hAllocation) : NULL;
-        BOOLEAN forceNc = (scanAl != NULL && scanAl->IsScanout != FALSE && u->PageTableLevel == 0u) ? TRUE : FALSE;
-        {
-            static volatile LONG ncLog;
-            if (forceNc && InterlockedIncrement(&ncLog) <= 8) {
-                EgLog("0x055A: scanout leaf PTE forced NC, hAllocation", (ULONG_PTR)u->hAllocation);
-                EgLog("  entries", u->NumPageTableEntries);
-            }
-        }
         for (i = 0; i < u->NumPageTableEntries && u->StartIndex + i < 512u; i++) {
             const DXGK_PTE *p = &u->pPageTableEntries[u->Flags.Repeat ? 0 : i];
-            ULONG64 e = EgEncodePte(ad, p, u->PageTableLevel, forceNc);
-            if (forceNc && p->Valid) {
-                InterlockedIncrement(&g_ScanoutNcPtes);
-            }
+            ULONG64 e = EgEncodePte(ad, p, u->PageTableLevel);
             UINT index = u->StartIndex + i;
             ULONG64 old = table[index];
 
@@ -11453,7 +10472,7 @@ static NTSTATUS APIENTRY EgBuildPagingBuffer(HANDLE hAdapter, DXGKARG_BUILDPAGIN
             if (needInv) {
                 if (u->hProcess != NULL) {
                     InterlockedIncrement(&((EG_PROCESS *)u->hProcess)->PagingGen);
-                } else if (u->FirstPteVirtualAddress >= ELISH_GPU_VA_MIN) {
+                } else {
                     InterlockedIncrement(&ad->Hw.PagingGen);
                 }
             }
@@ -11607,55 +10626,14 @@ static NTSTATUS APIENTRY EgPresent(HANDLE hContext, DXGKARG_PRESENT *a)
             if (ad != NULL && KeGetCurrentIrql() == PASSIVE_LEVEL &&
                 a->pAllocationInfo != NULL && a->NumSrcAllocations > 0) {
                 EG_ALLOCATION *rsrc = EgAsAlloc(a->pAllocationInfo[0].hDeviceSpecificAllocation);
-                if (rsrc != NULL) {
-                    /* 0x0558 (1.1): App -> DWM outbound fence.  The old MSM BO-table lookup
-                     * (DbyMsmBoReadPresentFence(rsrc->Topaz.bo)) never matched a WDDM KMT handle
-                     * and always returned 0.  Wait instead for the presenting process's OWN
-                     * LastSubmittedRenderSeq (recorded by EgQueueSubmit), bounded to 100 ms at
-                     * PASSIVE_LEVEL.  A timeout is not fatal: DWM still composes, and the
-                     * WAIT_SCANOUT_IDLE return path below still protects buffer reuse. */
-                    EG_PROCESS *proc = (ctx != NULL && ctx->Device != NULL) ? ctx->Device->Process : NULL;
-                    LONG prodSeq = 0;
-                    BOOLEAN procIsDwm = (proc != NULL && proc->IsCompositor) ? TRUE : FALSE;
-                    if (proc != NULL) {
-                        prodSeq = InterlockedCompareExchange(&proc->LastSubmittedRenderSeq, 0, 0);
-                    } else {
-                        BOOLEAN curDwm = FALSE;
-                        (VOID)EgProcCurrentSnapshot(&curDwm, &prodSeq);
-                    }
-                    if (prodSeq != 0) {
-                        UINT doneSeq = (UINT)InterlockedCompareExchange(&ad->RenderSeqCompleted, 0, 0);
-                        if ((LONG)((UINT)prodSeq - doneSeq) > 0) {
-                            BOOLEAN ok;
-                            static volatile LONG pwaitlog;
-                            InterlockedIncrement(&g_DwmProduceWaits);
-                            /* DWM's own producer fence waits on its own watermark (never on App packets). */
-                            ok = procIsDwm
-                                ? EgWaitDwmRenderSeq((UINT)prodSeq, 100u)
-                                : EgWaitRenderSeq(ad, (UINT)prodSeq, 100u);
-                            if (!ok) {
-                                InterlockedIncrement(&g_DwmProduceTmos);
-                            }
-                            if (InterlockedIncrement(&pwaitlog) <= 8) {
-                                EgLog("0x0558: redirected flip waited producer RenderSeq (ok)",
-                                      ((ULONG64)(UINT)prodSeq << 32) | (ULONG)ok);
-                                EgLogFlushNow();
-                            }
-                        }
-                    }
-                    /* 0x0558 (1.2 mark B): handoff marker.  Publish the baseline BEFORE the
-                     * active flag (full barriers) so a non-DWM WAIT_SCANOUT_IDLE never sees
-                     * active=1 with a stale baseline. */
-                    {
-                        LONG subSeq = InterlockedCompareExchange(&g_DwmSubmitSeq, 0, 0);
-                        if (!procIsDwm && prodSeq != 0) {
-                            EgAdvanceRedirectedWatermark(prodSeq);
-                        }
-                        InterlockedExchange(&rsrc->ConsumerRenderSeq, 0);
-                        InterlockedExchange(&rsrc->PresentedDwmSubmitSeq, subSeq);
-                        KeMemoryBarrier();
-                        InterlockedExchange(&rsrc->RedirectedActive, 1);
-                        InterlockedIncrement(&g_DwmPresentMarks);
+                if (rsrc != NULL && rsrc->IsTopaz && rsrc->Topaz.bo != 0u) {
+                    KLOCK_QUEUE_HANDLE lh;
+                    __u32 wf = 0u, pinned = 0u, untracked = 0u;
+                    KeAcquireInStackQueuedSpinLock(&g_DbyMsmLock, &lh);
+                    wf = DbyMsmBoReadPresentFence(&g_DbyMsmState, rsrc->Topaz.bo, &pinned, &untracked);
+                    KeReleaseInStackQueuedSpinLock(&lh);
+                    if (wf != 0u) {
+                        (VOID)EgWaitRenderSeq(ad, wf, 100u);
                     }
                 }
             }
@@ -11844,374 +10822,6 @@ static BOOLEAN EgIsScanoutAddrBusy(ULONGLONG iova)
         (ULONGLONG)g_MdssDirectArmedAddr == iova) {
         return TRUE;
     }
-    return FALSE;
-}
-
-/* 0x0557: Resolve a WAIT_SCANOUT_IDLE handle as a WDDM allocation (the UMD now sends
- * res->base.hKMAllocation, the same namespace as DPIN's km_alloc).  DxgkCbAcquireHandleData
- * requires IRQL <= APC_LEVEL, so callers must be at PASSIVE_LEVEL and must NOT hold
- * g_DbyMsmLock / g_MdssDirectLock.  On success the caller releases *pRel with
- * EgWaitScanReleaseAlloc() (every path, including early returns).  Returns NULL when the
- * handle is not one of our allocations; the caller then keeps the legacy MSM-table path. */
-static EG_ALLOCATION *EgWaitScanAcquireAlloc(EG_ADAPTER *ad, ULONG hAlloc,
-                                             DXGKARG_RELEASE_HANDLE *pRel)
-{
-    DXGKARGCB_GETHANDLEDATA gh;
-    PVOID rawAl = NULL;
-
-    *pRel = NULL;
-    if (ad == NULL || hAlloc == 0u) {
-        return NULL;
-    }
-    RtlZeroMemory(&gh, sizeof(gh));
-    gh.hObject = (D3DKMT_HANDLE)hAlloc;
-    gh.Type = DXGK_HANDLE_ALLOCATION;
-    if (ad->Dxgk.DxgkCbAcquireHandleData != NULL && ad->Dxgk.DxgkCbReleaseHandleData != NULL) {
-        rawAl = ad->Dxgk.DxgkCbAcquireHandleData(&gh, pRel);
-        if (EgAsAlloc(rawAl) == NULL && *pRel != NULL) {
-            DXGKARGCB_RELEASEHANDLEDATA rel;
-            rel.ReleaseHandle = *pRel;
-            rel.Type = DXGK_HANDLE_ALLOCATION;
-            ad->Dxgk.DxgkCbReleaseHandleData(rel);
-            *pRel = NULL;
-        }
-    } else if (ad->Dxgk.DxgkCbGetHandleData != NULL) {
-        rawAl = ad->Dxgk.DxgkCbGetHandleData(&gh);
-    }
-    return EgAsAlloc(rawAl);
-}
-
-static VOID EgWaitScanReleaseAlloc(EG_ADAPTER *ad, DXGKARG_RELEASE_HANDLE relHandle)
-{
-    if (ad != NULL && relHandle != NULL && ad->Dxgk.DxgkCbReleaseHandleData != NULL) {
-        DXGKARGCB_RELEASEHANDLEDATA rel;
-        rel.ReleaseHandle = relHandle;
-        rel.Type = DXGK_HANDLE_ALLOCATION;
-        ad->Dxgk.DxgkCbReleaseHandleData(rel);
-    }
-}
-
-/* 0x0557: Is a resolved WDDM allocation still in use by direct scanout / an unconfirmed flip?
- * Mirrors 6S Pro DispWaitBoNotScanning, but ONLY on per-allocation evidence:
- *   1. the allocation's own RenderSeq fence (DirectFence) is not yet completed;
- *   2. it is bound to a CB7 slot (DirectIova != 0) whose slot is still active / prev / queued /
- *      superseded-protected;
- *   3. its DirectIova equals the live DPU VIG0/VIG1 SRC0_ADDR (being scanned right now).
- * Deliberately NO global EgFlipPending() / g_DfpHasJob / g_MdssDirectPending here: those
- * describe the latest flip submitted by ANYONE (DWM flips every frame, so they are almost
- * always set) and may belong to a different BO.  This BO's own pending flip and "latch not
- * yet confirmed" are already covered by its own slot protection plus the live SRC0 address;
- * a global flag must not stall an already-idle back buffer for up to 25 ms per frame.
- * Lock-free: reads the same atomics the flip path publishes; no g_MdssDirectLock is held. */
-static BOOLEAN EgAllocScanoutBusy(EG_ADAPTER *ad, EG_ALLOCATION *al)
-{
-    LONG sl, iova;
-    UINT doneSeq, fence;
-
-    if (ad == NULL || al == NULL || ad->Hw.Broken) {
-        return FALSE;
-    }
-    /* 1) Per-allocation RenderSeq fence: not yet covered by the matching completion watermark.
-     * 0x0558: a fence snapshotted from DWM's own per-process RenderSeq (DirectDwm) is checked
-     * against g_DwmLastCompletedRenderSeq, not the global contiguous RenderSeqCompleted. */
-    doneSeq = (InterlockedCompareExchange(&al->DirectDwm, 0, 0) != 0)
-        ? (UINT)InterlockedCompareExchange(&g_DwmLastCompletedRenderSeq, 0, 0)
-        : (UINT)InterlockedCompareExchange(&ad->RenderSeqCompleted, 0, 0);
-    fence = (UINT)InterlockedCompareExchange(&al->DirectFence, 0, 0);
-    if ((LONG)(fence - doneSeq) > 0) {
-        return TRUE;
-    }
-    /* 2) Only an allocation actually bound by DPIN can be protected by a CB7 slot.
-     * Zero-init DirectSlot (0) is NOT a slot binding, hence the DirectIova != 0 guard. */
-    sl = InterlockedCompareExchange(&al->DirectSlot, 0, 0);
-    iova = InterlockedCompareExchange(&al->DirectIova, 0, 0);
-    if (iova != 0) {
-        if (sl >= 0 && (sl == g_MdssDirectActiveSlot || sl == g_MdssDirectPrevActiveSlot ||
-                        sl == g_MdssDirectQueuedSlot || EgMdssDirectIsSlotProtected(sl))) {
-            return TRUE;
-        }
-        /* 3) The DPU is scanning this allocation's IOVA right now. */
-        if (g_DpuVig0 != NULL && DPU_RD(g_DpuVig0, EG_SSPP_SRC0_ADDR) == (ULONG)iova) {
-            return TRUE;
-        }
-        if (g_DpuVig1 != NULL && DPU_RD(g_DpuVig1, EG_SSPP_SRC0_ADDR) == (ULONG)iova) {
-            return TRUE;
-        }
-    }
-    /* 4) 0x0558: handed to DWM by RedirectedFlip but the compositor has not finished sampling
-     * it yet (6S Pro MsmConsumerBusyLocked / MsmWaitDwmComposeIdle parity).  Only non-critical
-     * callers reach the wait; DWM/csrss/winlogon are never held back.  Note this check must
-     * run even when DirectIova == 0: App swap-chain buffers are DWM-composited, not DPIN'd. */
-    if (EgDwmComposePending(al)) {
-        return TRUE;
-    }
-    return FALSE;
-}
-
-/* 0x0558: bounded PASSIVE_LEVEL wait for the compositor's OWN completion watermark.  Mirrors
- * EgWaitRenderSeq() but polls g_DwmLastCompletedRenderSeq, so DWM's fence never waits for
- * unrelated App RenderSeqs (the global contiguous watermark would include them). */
-static BOOLEAN EgWaitDwmRenderSeq(UINT targetSeq, ULONG timeoutMs)
-{
-    LARGE_INTEGER qf = { 0 };
-    ULONG64 startQpc, deadlineQpc;
-
-    if (targetSeq == 0u) {
-        return TRUE;
-    }
-    if ((LONG)(targetSeq - (UINT)InterlockedCompareExchange(&g_DwmLastCompletedRenderSeq, 0, 0)) <= 0) {
-        return TRUE;
-    }
-    if (KeGetCurrentIrql() != PASSIVE_LEVEL || timeoutMs == 0u) {
-        return FALSE;
-    }
-    startQpc = (ULONG64)KeQueryPerformanceCounter(&qf).QuadPart;
-    if (qf.QuadPart <= 0) {
-        qf.QuadPart = 19200000LL;
-    }
-    deadlineQpc = startQpc + ((ULONG64)qf.QuadPart * (ULONG64)timeoutMs) / 1000ull;
-    while ((LONG)(targetSeq - (UINT)InterlockedCompareExchange(&g_DwmLastCompletedRenderSeq, 0, 0)) > 0) {
-        if ((ULONG64)KeQueryPerformanceCounter(NULL).QuadPart >= deadlineQpc) {
-            return FALSE;
-        }
-        EgHiWaitUs(500u);                   /* 0x0559: 500 us high-res step */
-    }
-    return TRUE;
-}
-
-/* 0x0558: port of 6S Pro MsmWaitDwmComposeIdle() (msm.c:194-272) for ONE allocation's
- * RedirectedFlip baseline.  PASSIVE_LEVEL only; every path is bounded by timeoutMs.
- *  1. wait until DWM completed at least one NEW submit + hardware-latched flip strictly after
- *     the baseline AND no newer DWM submit is still mid-flight (6S Pro msm.c:225 condition),
- *     sleeping on g_DwmComposeEvent with the remaining budget;
- *  2. CAS-clear the baseline and clear RedirectedActive (a newer handoff restarts the check);
- *  3. if DWM's last GPU submit RenderSeq is not yet retired in g_DwmLastCompletedRenderSeq,
- *     wait for that OWN watermark with the remaining budget.
- * DWM inactive for > 150 ms (screen off / suspended) => stop waiting and clear the marker.
- * Returns TRUE when the handoff is idle (or DWM inactive), FALSE on timeout / device lost. */
-static BOOLEAN EgWaitDwmComposeIdle(EG_ADAPTER *ad, EG_ALLOCATION *al, ULONG timeoutMs)
-{
-    LARGE_INTEGER freq = { 0 };
-    LONG64 t0, deadline;
-    LONG baseline;
-    BOOLEAN waited = FALSE;
-
-    if (ad == NULL || al == NULL || timeoutMs == 0u || KeGetCurrentIrql() != PASSIVE_LEVEL) {
-        return FALSE;
-    }
-    if (InterlockedCompareExchange(&al->RedirectedActive, 0, 0) == 0 &&
-        InterlockedCompareExchange(&al->ConsumerRenderSeq, 0, 0) == 0) {
-        return TRUE;
-    }
-    if (EgIsCriticalSystemProcess()) {
-        return TRUE;                        /* DWM / critical processes never wait on DWM */
-    }
-    InterlockedIncrement(&g_DwmWaitCalls);
-    t0 = KeQueryPerformanceCounter(&freq).QuadPart;
-    if (freq.QuadPart <= 0) {
-        freq.QuadPart = 19200000LL;
-    }
-    deadline = t0 + (freq.QuadPart * (LONG64)timeoutMs) / 1000LL;
-
-    if (InterlockedCompareExchange(&al->RedirectedActive, 0, 0) != 0) {
-        baseline = InterlockedCompareExchange(&al->PresentedDwmSubmitSeq, 0, 0);
-        if (baseline == 0) {
-            InterlockedExchange(&al->RedirectedActive, 0);
-        } else {
-            for (;;) {
-                LONG64 snap;
-                BOOLEAN needWait;
-                KIRQL irql;
-                LONG64 now, remTicks, rem100ns;
-                LARGE_INTEGER due;
-
-                if (ad->Hw.Broken) {
-                    return FALSE;
-                }
-                if (!EgDwmIsActive(&freq, &now)) {
-                    /* DWM went idle (screen off / suspended): stop waiting, clear the stale marker. */
-                    if (InterlockedCompareExchange(&al->PresentedDwmSubmitSeq, 0, baseline) == baseline) {
-                        InterlockedExchange(&al->ConsumerRenderSeq, 0);
-                        KeMemoryBarrier();
-                        InterlockedExchange(&al->RedirectedActive, 0);
-                    }
-                    return TRUE;
-                }
-                /* 0x055I (R1): 6S Pro V2 snapshot check under g_DwmComposeLock (no curSubSeq-curFlipSeq!). */
-                KeAcquireSpinLock(&g_DwmComposeLock, &irql);
-                snap = InterlockedCompareExchange64(&g_DwmFlipSnapshot, 0, 0);
-                needWait = !EgConsumerReleased(baseline, snap);
-                if (needWait) {
-                    KeClearEvent(&g_DwmComposeEvent);
-                }
-                KeReleaseSpinLock(&g_DwmComposeLock, irql);
-                if (!needWait) {
-                    UINT fSeq = (UINT)((ULONGLONG)snap >> 32);
-                    UINT fRen = (UINT)((ULONGLONG)snap & 0xFFFFFFFFull);
-                    LONG delta = (LONG)(fSeq - (UINT)baseline);
-                    if (delta > 0) {
-                        InterlockedExchangeAdd(&g_DwmWaitSeqDelta, delta);
-                    }
-                    if (InterlockedCompareExchange(&al->PresentedDwmSubmitSeq, 0, baseline) == baseline) {
-                        InterlockedExchange(&al->ConsumerRenderSeq, (LONG)fRen);
-                        KeMemoryBarrier();
-                        InterlockedExchange(&al->RedirectedActive, 0);
-                        break;
-                    }
-                    /* A newer RedirectedFlip replaced the baseline while we were waiting. */
-                    baseline = InterlockedCompareExchange(&al->PresentedDwmSubmitSeq, 0, 0);
-                    if (baseline == 0) {
-                        InterlockedExchange(&al->RedirectedActive, 0);
-                        break;
-                    }
-                    if (KeQueryPerformanceCounter(NULL).QuadPart >= deadline) {
-                        InterlockedIncrement(&g_DwmWaitTimeouts);
-                        return FALSE;
-                    }
-                    continue;
-                }
-                now = KeQueryPerformanceCounter(NULL).QuadPart;
-                if (now >= deadline) {
-                    InterlockedIncrement(&g_DwmWaitTimeouts);
-                    return FALSE;
-                }
-                remTicks = deadline - now;
-                rem100ns = (remTicks * 10000000LL) / freq.QuadPart;
-                if (rem100ns <= 0) {
-                    InterlockedIncrement(&g_DwmWaitTimeouts);
-                    return FALSE;
-                }
-                if (!waited) {
-                    waited = TRUE;
-                    InterlockedIncrement(&g_DwmWaitWaited);
-                }
-                due.QuadPart = -rem100ns;
-                (VOID)KeWaitForSingleObject(&g_DwmComposeEvent, Executive, KernelMode, FALSE, &due);
-            }
-        }
-    }
-
-    /* Phase 2 (0x055I R1): wait ONLY on this buffer's latched fixed ConsumerRenderSeq,
-     * never chasing the advancing global g_DwmLastRenderSeq. */
-    {
-        UINT cSeq = (UINT)InterlockedCompareExchange(&al->ConsumerRenderSeq, 0, 0);
-        if (cSeq != 0u &&
-            (LONG)(cSeq - (UINT)InterlockedCompareExchange(&g_DwmLastCompletedRenderSeq, 0, 0)) > 0) {
-            LONG64 now = KeQueryPerformanceCounter(NULL).QuadPart;
-            ULONG remainMs;
-            if (now >= deadline) {
-                InterlockedIncrement(&g_DwmWaitTimeouts);
-                return FALSE;
-            }
-            remainMs = (ULONG)(((deadline - now) * 1000LL) / freq.QuadPart);
-            if (remainMs == 0u) {
-                remainMs = 1u;
-            }
-            if (!EgWaitDwmRenderSeq(cSeq, remainMs)) {
-                InterlockedIncrement(&g_DwmWaitTimeouts);
-                return FALSE;
-            }
-        }
-        if (cSeq != 0u) {
-            (VOID)InterlockedCompareExchange(&al->ConsumerRenderSeq, 0, (LONG)cSeq);
-        }
-    }
-    return TRUE;
-}
-
-/* 0x0557/0x0558: PASSIVE_LEVEL wait until EgAllocScanoutBusy() clears.
- *  - direct-scan fence part: EgWaitDwmRenderSeq() for a DWM-owned DirectFence (DirectDwm), else
- *    EgWaitRenderSeq() for App fences, both with the remaining budget;
- *  - 0x0558 DWM handoff part: EgWaitDwmComposeIdle() (event wait) with the remaining budget;
- *  - everything else polls at 1 ms granularity.
- * Total budget = min(timeoutMs, 100 ms) (0x0558 hard cap; UMD passes 25 ms).
- * Returns TRUE when idle or the device is lost (caller checks ad->Hw.Broken), FALSE on timeout. */
-static BOOLEAN EgWaitScanoutAllocIdle(EG_ADAPTER *ad, EG_ALLOCATION *al, ULONG timeoutMs)
-{
-    LARGE_INTEGER qf = { 0 };
-    ULONG64 startQpc, deadlineQpc;
-    UINT fence;
-    BOOLEAN fenceDwm;
-
-    if (ad == NULL || al == NULL) {
-        return TRUE;
-    }
-    if (!EgAllocScanoutBusy(ad, al)) {
-        return TRUE;
-    }
-    if (timeoutMs == 0u || KeGetCurrentIrql() != PASSIVE_LEVEL) {
-        return FALSE;
-    }
-    /* 0x055H (Defense 3): Mirror Xiaomi Pad 6S Pro non-DWM scanout wait floor.
-     * Under DWM run_ahead=1, apps must not overwrite a redirected front buffer
-     * that is still armed/pending/active on display within 25 ms. */
-    if ((InterlockedCompareExchange(&al->RedirectedActive, 0, 0) != 0 ||
-         InterlockedCompareExchange(&al->ConsumerRenderSeq, 0, 0) != 0) &&
-        !EgIsCriticalSystemProcess() && timeoutMs < 80u) {
-        timeoutMs = 80u;
-    }
-    if (timeoutMs > 100u) {
-        timeoutMs = 100u;                   /* 0x0558: never wait longer than 100 ms */
-    }
-    InterlockedIncrement(&g_WaitScanWaited);
-    startQpc = (ULONG64)KeQueryPerformanceCounter(&qf).QuadPart;
-    if (qf.QuadPart <= 0) {
-        qf.QuadPart = 19200000LL;
-    }
-    deadlineQpc = startQpc + ((ULONG64)qf.QuadPart * (ULONG64)timeoutMs) / 1000ull;
-    for (;;) {
-        ULONG64 nowQpc;
-        if (ad->Hw.Broken) {
-            return TRUE;
-        }
-        fenceDwm = (InterlockedCompareExchange(&al->DirectDwm, 0, 0) != 0);
-        fence = (UINT)InterlockedCompareExchange(&al->DirectFence, 0, 0);
-        if (fence != 0u &&
-            (LONG)(fence - (fenceDwm
-                ? (UINT)InterlockedCompareExchange(&g_DwmLastCompletedRenderSeq, 0, 0)
-                : (UINT)InterlockedCompareExchange(&ad->RenderSeqCompleted, 0, 0))) > 0) {
-            ULONG remainMs;
-            nowQpc = (ULONG64)KeQueryPerformanceCounter(NULL).QuadPart;
-            if (nowQpc >= deadlineQpc) {
-                break;
-            }
-            remainMs = (ULONG)(((deadlineQpc - nowQpc) * 1000ull) / (ULONG64)qf.QuadPart);
-            if (remainMs == 0u) {
-                remainMs = 1u;
-            }
-            if (fenceDwm) {
-                (VOID)EgWaitDwmRenderSeq(fence, remainMs);
-            } else {
-                (VOID)EgWaitRenderSeq(ad, fence, remainMs);
-            }
-        }
-        if (ad->Hw.Broken) {
-            return TRUE;
-        }
-        /* 0x0558/0x055I: DWM handoff wait for non-critical callers (PASSIVE, remaining budget). */
-        if ((InterlockedCompareExchange(&al->RedirectedActive, 0, 0) != 0 ||
-             InterlockedCompareExchange(&al->ConsumerRenderSeq, 0, 0) != 0) &&
-            !EgIsCriticalSystemProcess()) {
-            ULONG remainMs;
-            nowQpc = (ULONG64)KeQueryPerformanceCounter(NULL).QuadPart;
-            if (nowQpc >= deadlineQpc) {
-                break;
-            }
-            remainMs = (ULONG)(((deadlineQpc - nowQpc) * 1000ull) / (ULONG64)qf.QuadPart);
-            if (remainMs == 0u) {
-                remainMs = 1u;
-            }
-            (VOID)EgWaitDwmComposeIdle(ad, al, remainMs);
-        }
-        if (!EgAllocScanoutBusy(ad, al)) {
-            return TRUE;
-        }
-        if ((ULONG64)KeQueryPerformanceCounter(NULL).QuadPart >= deadlineQpc) {
-            break;
-        }
-        EgHiWaitUs(500u);                   /* 0x0559: 500 us high-res step (was 1 ms coarse) */
-    }
-    InterlockedIncrement(&g_WaitScanTimeouts);
     return FALSE;
 }
 
@@ -12428,9 +11038,6 @@ static NTSTATUS APIENTRY EgEscape(HANDLE hAdapter, const DXGKARG_ESCAPE *a)
         BOOLEAN doPanelScaleSync = FALSE;
         ULONG panelStretch = 0u;
         BOOLEAN panelPersist = FALSE;
-        struct topazgpu_wait_scanout_idle *waitScanW = NULL;
-        struct topazgpu_wait_scanout_idle_v2 *waitScanV2W = NULL;
-        struct topazgpu_mark_redirected *markW = NULL;   /* 0x055A: MARK_REDIRECTED */
 
         if (EgHandleSyncobjArrayEscape(esc)) {
             return STATUS_SUCCESS;
@@ -12447,26 +11054,10 @@ static NTSTATUS APIENTRY EgEscape(HANDLE hAdapter, const DXGKARG_ESCAPE *a)
                 panelStretch = (ps->stretch_fill != 0u) ? 1u : 0u;
                 panelPersist = ((ps->flags & TOPAZGPU_PANEL_SCALING_F_PERSIST) != 0u) ? TRUE : FALSE;
             }
-        } else if (esc->nr == TOPAZGPU_NR_SCANOUT_HINT &&
-                   esc->size >= sizeof(unsigned int) && esc->ret == 0) {
-            /* 0x055A (1.3): thread-scoped hint sent by the UMD around creating primary / presentable
-             * linear images; the next EgCreateAllocation on this thread is marked IsScanout. */
-            const unsigned int hintOn = *(const unsigned int *)esc->data;
-            LONG tid = (LONG)(ULONG_PTR)PsGetCurrentThreadId();
-            if (hintOn != 0u) {
-                InterlockedExchange(&g_ScanoutHintTid, tid);
-                InterlockedExchange(&g_ScanoutHintOn, 1);
-            } else if (InterlockedCompareExchange(&g_ScanoutHintTid, 0, 0) == tid) {
-                InterlockedExchange(&g_ScanoutHintOn, 0);
-            }
-        } else if (ad != NULL && esc->nr == TOPAZGPU_NR_MARK_REDIRECTED &&
-                   esc->size >= sizeof(struct topazgpu_mark_redirected) && esc->ret == 0) {
-            markW = (struct topazgpu_mark_redirected *)esc->data;
         } else if (ad != NULL && esc->nr == TOPAZGPU_NR_WAIT_SCANOUT_IDLE &&
                    esc->size >= sizeof(struct topazgpu_wait_scanout_idle) && esc->ret == 0) {
             const struct topazgpu_wait_scanout_idle *w = (const struct topazgpu_wait_scanout_idle *)esc->data;
             __u32 pinned = 0u, untracked = 0u;
-            waitScanW = (struct topazgpu_wait_scanout_idle *)w;
             waitFence = DbyMsmBoReadPresentFence(&g_DbyMsmState, w->handle, &pinned, &untracked);
             waitScanIova = DbyMsmBoGetIova(&g_DbyMsmState, w->handle);
             waitTimeoutMs = (w->timeout_ms > 500u) ? 500u : w->timeout_ms;
@@ -12479,7 +11070,6 @@ static NTSTATUS APIENTRY EgEscape(HANDLE hAdapter, const DXGKARG_ESCAPE *a)
             __u32 pinned = 0u, untracked = 0u;
             UINT doneSeq = (UINT)InterlockedCompareExchange(&ad->RenderSeqCompleted, 0, 0);
             BOOLEAN fenceBusy, scanBusy;
-            waitScanV2W = w;
             waitFence = DbyMsmBoReadPresentFence(&g_DbyMsmState, w->handle, &pinned, &untracked);
             waitScanIova = DbyMsmBoGetIova(&g_DbyMsmState, w->handle);
             fenceBusy = (waitFence != 0u && (LONG)(waitFence - doneSeq) > 0);
@@ -12516,86 +11106,6 @@ static NTSTATUS APIENTRY EgEscape(HANDLE hAdapter, const DXGKARG_ESCAPE *a)
             }
             EgLog("disp: panel scaling escape set, stretch", panelStretch);
         }
-
-        /* 0x0557: WAIT_SCANOUT_IDLE / V2.  The UMD now passes the WDDM allocation handle
-         * (res->base.hKMAllocation), not an MSM BO handle, so resolve it at PASSIVE_LEVEL
-         * (DxgkCbAcquireHandleData needs <= APC_LEVEL; never under g_DbyMsmLock).  If it is not
-         * one of our allocations, keep the legacy MSM-table flags computed above (mixed-version
-         * compatibility).  Waiting happens here without g_MdssDirectLock. */
-        if (waitScanW != NULL || waitScanV2W != NULL) {
-            struct topazgpu_wait_scanout_idle *w =
-                (waitScanW != NULL) ? waitScanW : (struct topazgpu_wait_scanout_idle *)waitScanV2W;
-            BOOLEAN isV2 = (waitScanV2W != NULL) ? TRUE : FALSE;
-            ULONG timeoutMs = (w->timeout_ms > 500u) ? 500u : w->timeout_ms;
-            DXGKARG_RELEASE_HANDLE relHandle = NULL;
-            EG_ALLOCATION *al = NULL;
-
-            InterlockedIncrement(&g_WaitScanCalls);
-            if (EgProcCurrentIsCompositor()) {
-                InterlockedIncrement(&g_WaitScanCallerDwm);
-            } else {
-                InterlockedIncrement(&g_WaitScanCallerNonDwm);
-            }
-            if (KeGetCurrentIrql() == PASSIVE_LEVEL) {
-                al = EgWaitScanAcquireAlloc(ad, w->handle, &relHandle);
-            }
-            if (al != NULL) {
-                InterlockedIncrement(&g_WaitScanAllocs);
-                doWaitScanout = FALSE;
-                doWaitScanoutV2 = FALSE;
-                if (ad->Hw.Broken) {
-                    if (isV2) {
-                        waitScanV2W->result = TOPAZGPU_SCANOUT_DEVICE_LOST;
-                    }
-                } else if (EgAllocScanoutBusy(ad, al)) {
-                    if (isV2 && (((waitScanV2W->flags & TOPAZGPU_SCANOUT_F_POLL_ONLY) != 0u) || timeoutMs == 0u)) {
-                        waitScanV2W->result = TOPAZGPU_SCANOUT_BUSY;
-                    } else if (timeoutMs > 0u) {
-                        BOOLEAN idle = EgWaitScanoutAllocIdle(ad, al, timeoutMs);
-                        if (isV2) {
-                            if (ad->Hw.Broken) {
-                                waitScanV2W->result = TOPAZGPU_SCANOUT_DEVICE_LOST;
-                            } else {
-                                waitScanV2W->result = idle ? TOPAZGPU_SCANOUT_RETIRED : TOPAZGPU_SCANOUT_TIMEOUT;
-                            }
-                        }
-                    }
-                } else if (isV2) {
-                    waitScanV2W->result = TOPAZGPU_SCANOUT_RETIRED;
-                }
-                EgWaitScanReleaseAlloc(ad, relHandle);
-            }
-        }
-
-        /* 0x055A: MARK_REDIRECTED - an app handed its presentable allocation to DWM.  Stamp the
-         * baseline (g_DwmSubmitSeq at handoff) and arm the 1.2 compose wait; DWM's own presents
-         * are skipped.  PASSIVE only (DxgkCbAcquireHandleData). */
-        if (markW != NULL) {
-            InterlockedIncrement(&g_MarkRedirectCalls);
-            if (ad != NULL && KeGetCurrentIrql() == PASSIVE_LEVEL && !EgProcCurrentIsCompositor()) {
-                DXGKARG_RELEASE_HANDLE relHandle2 = NULL;
-                EG_ALLOCATION *mal = EgWaitScanAcquireAlloc(ad, markW->handle, &relHandle2);
-                if (mal != NULL) {
-                    BOOLEAN curDwm = FALSE;
-                    LONG curLastSeq = 0;
-                    if (EgProcCurrentSnapshot(&curDwm, &curLastSeq) && !curDwm && curLastSeq != 0) {
-                        EgAdvanceRedirectedWatermark(curLastSeq);
-                    }
-                    InterlockedExchange(&mal->ConsumerRenderSeq, 0);
-                    InterlockedExchange(&mal->PresentedDwmSubmitSeq,
-                                        InterlockedCompareExchange(&g_DwmSubmitSeq, 0, 0));
-                    KeMemoryBarrier();
-                    InterlockedExchange(&mal->RedirectedActive, 1);
-                    InterlockedIncrement(&g_MarkRedirectOk);
-                    EgWaitScanReleaseAlloc(ad, relHandle2);
-                } else {
-                    InterlockedIncrement(&g_MarkRedirectSkipped);
-                }
-            } else {
-                InterlockedIncrement(&g_MarkRedirectSkipped);
-            }
-        }
-
         if ((doWaitScanout || doWaitScanoutV2 || doWaitFence) &&
             ad != NULL && KeGetCurrentIrql() == PASSIVE_LEVEL) {
             BOOLEAN ok = (waitFence != 0u) ? EgWaitRenderSeq(ad, waitFence, waitTimeoutMs) : TRUE;
@@ -12943,7 +11453,7 @@ static NTSTATUS APIENTRY EgCollectDbgInfo(HANDLE hAdapter, const DXGKARG_COLLECT
                 dpBuf[0] = 0;
                 (VOID)DbyDpGetDebugSummary(dpBuf, sizeof(dpBuf));
                 (VOID)RtlStringCbPrintfA((CHAR *)a->pBuffer, a->BufferSize,
-                    "dbygpu build=0x055I n0=%ld/%ld n1=%ld/%ld n2=%ld/%ld rseq=%ld/%ld broken=%d tdr=%ld/%ld "
+                    "dbygpu build=0x0556 n0=%ld/%ld n1=%ld/%ld n2=%ld/%ld rseq=%ld/%ld broken=%d tdr=%ld/%ld "
                     "rbbm=0x%08X int0=0x%08X rptr=0x%X wptr=0x%X cp_flt=0x%08X ib1=0x%llX/%u "
                     "smmu_fsr=0x%08X far=0x%llX fsynr=0x%08X/0x%08X uche_pf=0x%X ttbr0=0x%llX blk=%s "
                     "bo=%u/%lluMB irq=%d/%ld cb7=%ld slot=%ld %s\n",
@@ -13439,26 +11949,9 @@ static BOOLEAN EgCommitMpoLayersLocked(EG_ADAPTER *a, const EG_MPO_LAYER_STATE *
         }
         InterlockedExchange(&g_MdssDirectArmSeq, aseq);
     }
-    /* 0x0558/0x055H/0x055I: tag this armed multi-plane snapshot as compositor-owned when the
-     * primary (top) layer allocation was created by DWM, and notify immediately at ARM time. */
-    {
-        BOOLEAN isComp = (layers[0].IsCompositor != FALSE);
-        LONG mpoSubSeq = isComp
-            ? ((layers[0].DirectSubSeq != 0) ? layers[0].DirectSubSeq : InterlockedCompareExchange(&g_DwmSubmitSeq, 0, 0))
-            : 0;
-        UINT mpoRenSeq = isComp
-            ? ((layers[0].DirectFence != 0u) ? layers[0].DirectFence : (UINT)InterlockedCompareExchange(&g_DwmLastRenderSeq, 0, 0))
-            : 0u;
-        InterlockedExchange(&g_MdssDirectArmedDwm, isComp ? 1 : 0);
-        InterlockedExchange(&g_MdssDirectArmedDwmSeq, mpoSubSeq);
-        InterlockedExchange(&g_MdssDirectArmedDwmRenderSeq, (LONG)mpoRenSeq);
-        InterlockedExchange(&g_MdssDirectArmed, 1);
-        InterlockedExchange(&g_MdssDirectMode, 1);
-        InterlockedExchange(&g_MdssDirectArmHoldTicks, 0);
-        if (isComp) {
-            EgDwmNotifyCompositorFlip(mpoSubSeq, mpoRenSeq);
-        }
-    }
+    InterlockedExchange(&g_MdssDirectArmed, 1);
+    InterlockedExchange(&g_MdssDirectMode, 1);
+    InterlockedExchange(&g_MdssDirectHoldTicks, 0);
     return TRUE;
 }
 
@@ -13546,10 +12039,6 @@ static NTSTATUS APIENTRY EgSetVidPnSourceAddressWithMultiPlaneOverlay3(
                     ls->AlphaBlend = (p->PlaneAttributes.Blend.AlphaBlend != 0u) ? TRUE : FALSE;
                     ls->IsNoCopy = isNoCopy;
                     ls->IsSysmem = isSysmem;
-                    ls->IsCompositor = (al->IsDwmOwned != FALSE);   /* 0x0558: DWM-created layer BO */
-                    ls->DirectFence = (ULONG)InterlockedCompareExchange((volatile LONG *)&al->DirectFence, 0, 0);
-                    ls->DirectDwm = (InterlockedCompareExchange((volatile LONG *)&al->DirectDwm, 0, 0) != 0);
-                    ls->DirectSubSeq = InterlockedCompareExchange((volatile LONG *)&al->DirectSubSeq, 0, 0);
                     ls->LayerIndex = p->LayerIndex;
                     ls->SegmentId = p->ppContextData[0]->SegmentId;
                     ls->SegmentAddress = p->ppContextData[0]->SegmentAddress.QuadPart;
@@ -13606,39 +12095,9 @@ static NTSTATUS APIENTRY EgSetVidPnSourceAddressWithMultiPlaneOverlay3(
     if (!EgIsDfpsFreezeActive() && canHwMulti && needMultiHw && allHwCapable && snapCount > 0u) {
         /* 0x0555: Multi-plane / YUV / scaled MPO3 with GPU RenderSeq fence check + async
          * worker fallback (never drop frames when busy, never overwrite live IOVA). */
-        /* 0x0559: like the single-plane branch, do NOT force the global RenderSeqSubmitted here.
-         * Take the maximum DirectFence over the active layers and use the matching watermark when
-         * EVERY active layer's fence is the compositor's own (all layers DPIN'd by DWM).  If any
-         * layer has no per-layer fence, or belongs to an App, keep the old global watermark
-         * (conservative: unknown layers may be written by third-party GPU work). */
-        UINT subFence = 0u;
-        UINT doneFence;
-        BOOLEAN fenceIsDwm = FALSE;
-        BOOLEAN fenceDone;
-        {
-            ULONG li;
-            BOOLEAN allDwm = TRUE;
-            for (li = 0u; li < snapCount; li++) {
-                UINT lf = snapLayers[li].DirectFence;
-                if (lf == 0u || !snapLayers[li].DirectDwm) {
-                    allDwm = FALSE;
-                    break;
-                }
-                if ((LONG)(lf - subFence) > 0) {
-                    subFence = lf;
-                }
-            }
-            if (!allDwm || subFence == 0u) {
-                subFence = (UINT)InterlockedCompareExchange(&a->RenderSeqSubmitted, 0, 0);
-                fenceIsDwm = FALSE;
-            } else {
-                fenceIsDwm = TRUE;
-            }
-        }
-        doneFence = fenceIsDwm
-            ? (UINT)InterlockedCompareExchange(&g_DwmLastCompletedRenderSeq, 0, 0)
-            : (UINT)InterlockedCompareExchange(&a->RenderSeqCompleted, 0, 0);
-        fenceDone = (subFence == 0u || (LONG)(subFence - doneFence) <= 0);
+        UINT subFence = (UINT)InterlockedCompareExchange(&a->RenderSeqSubmitted, 0, 0);
+        UINT doneFence = (UINT)InterlockedCompareExchange(&a->RenderSeqCompleted, 0, 0);
+        BOOLEAN fenceDone = (subFence == 0u || (LONG)(subFence - doneFence) <= 0);
         mpoHwHandled = TRUE;
 
         if (fenceDone && !EgFlipPending() && !EgIsNearVblankDeadline() &&
@@ -13647,9 +12106,6 @@ static NTSTATUS APIENTRY EgSetVidPnSourceAddressWithMultiPlaneOverlay3(
             if (InterlockedCompareExchange(&g_MdssDirectArmed, 0, 0) != 0) {
                 g_MdssDirectLatchedAddr = g_MdssDirectArmedAddr;
                 EgPromoteArmedPresentIds(a);
-                { LONG prevDwmSeq0559 = InterlockedCompareExchange(&g_MdssDirectArmedDwmSeq, 0, 0);
-                  UINT prevDwmRen055I = (UINT)InterlockedCompareExchange(&g_MdssDirectArmedDwmRenderSeq, 0, 0);
-                  if (prevDwmSeq0559 != 0) EgDwmNotifyCompositorFlip(prevDwmSeq0559, prevDwmRen055I); }
                 InterlockedExchange(&g_MdssDirectArmed, 0);
                 InterlockedExchange(&g_MdssDirectArmSeq, 0);
                 EgMdssDirectClearSuperseded();
@@ -13668,7 +12124,6 @@ static NTSTATUS APIENTRY EgSetVidPnSourceAddressWithMultiPlaneOverlay3(
             dfpLocked = EgDfpLockSafe(&dfpIrql);
             EgDfpSeqBegin();
             g_DfpFence = subFence;
-            InterlockedExchange(&g_DfpFenceDwm, fenceIsDwm ? 1 : 0);   /* 0x0559: per-layer fence if all DWM */
             g_DfpEpoch = a->Epoch;
             g_DfpAdapter = a;
             g_DfpMpoCount = snapCount;
@@ -13683,10 +12138,12 @@ static NTSTATUS APIENTRY EgSetVidPnSourceAddressWithMultiPlaneOverlay3(
             InterlockedExchange(&g_MdssDirectPending, 1);
             InterlockedExchange(&g_MdssDirectMode, 1);
             if (!wasPending) {
-                InterlockedExchange(&g_MdssDirectPendHoldTicks, 0);
+                InterlockedExchange(&g_MdssDirectHoldTicks, 0);
             }
             InterlockedIncrement(&g_DfpMpoMultiDeferred);
-            EgDfpKickPublishedJob();
+            if (KeGetCurrentIrql() <= DISPATCH_LEVEL) {
+                KeSetEvent(&g_DfpWakeEvent, 0, FALSE);
+            }
         } else {
             mpoHwHandled = FALSE;
         }
@@ -13699,52 +12156,27 @@ static NTSTATUS APIENTRY EgSetVidPnSourceAddressWithMultiPlaneOverlay3(
         ULONG dIova = (ULONG)InterlockedCompareExchange((volatile LONG *)&primDirectAl->DirectIova, 0, 0);
         LONG dGen = InterlockedCompareExchange((volatile LONG *)&primDirectAl->DirectGen, 0, 0);
         UINT dFence = (UINT)InterlockedCompareExchange((volatile LONG *)&primDirectAl->DirectFence, 0, 0);
-        /* 0x0558 (2.1): NO global RenderSeqSubmitted override here any more.  It forced every
-         * DWM flip to wait for whatever Edge/App batch had been submitted last (93 % deferred).
-         * dFence is now the compositor's own per-process snapshot (EgMdssDirectPinUser) and is
-         * compared against the matching watermark: g_DwmLastCompletedRenderSeq for a DWM fence,
-         * the global RenderSeqCompleted for an App direct-scan fence. */
-        BOOLEAN dFenceIsDwm = (InterlockedCompareExchange((volatile LONG *)&primDirectAl->DirectDwm, 0, 0) != 0);
-        LONG dSubSeq = InterlockedCompareExchange((volatile LONG *)&primDirectAl->DirectSubSeq, 0, 0);
-        UINT doneFence = dFenceIsDwm
-            ? (UINT)InterlockedCompareExchange(&g_DwmLastCompletedRenderSeq, 0, 0)
-            : (UINT)InterlockedCompareExchange(&a->RenderSeqCompleted, 0, 0);
+        UINT subFence = (UINT)InterlockedCompareExchange(&a->RenderSeqSubmitted, 0, 0);
+        UINT doneFence = (UINT)InterlockedCompareExchange(&a->RenderSeqCompleted, 0, 0);
+        if ((LONG)(subFence - dFence) > 0) {
+            dFence = subFence;
+        }
         BOOLEAN fenceDone = (dFence == 0u || (LONG)(dFence - doneFence) <= 0);
         if (dSl >= 0 && dSl < (LONG)EG_MDSS_DIRECT_SLOTS && dIova != 0u && dGen != 0 &&
             g_MdssDirectCache[dSl].InUse &&
             InterlockedCompareExchange(&g_MdssDirectCache[dSl].PinGen, 0, 0) == dGen) {
             directFlipped = TRUE;
-            /* 0x0559: WHY did this single-plane DWM flip miss the immediate path?  One counter per
-             * reason (cumulative; perf deltas show the distribution).  The real condition below is
-             * unchanged; this block only probes the same state just before it. */
-            {
-                BOOLEAN _immFence = fenceDone;
-                BOOLEAN _immFlip = EgFlipPending();
-                BOOLEAN _immVb = EgIsNearVblankDeadline();
-                BOOLEAN _immJob = (InterlockedCompareExchange(&g_DfpHasJob, 0, 0) != 0);
-                if (!(_immFence && !_immFlip && !_immVb && !_immJob)) {
-                    if (!_immFence) InterlockedIncrement(&g_DfpImmFail[0]);
-                    if (_immFlip) InterlockedIncrement(&g_DfpImmFail[1]);
-                    if (_immVb) InterlockedIncrement(&g_DfpImmFail[2]);
-                    if (_immJob) InterlockedIncrement(&g_DfpImmFail[3]);
-                } else if (InterlockedCompareExchange(&g_DfpBusy, 0, 0) != 0) {
-                    InterlockedIncrement(&g_DfpImmFail[4]);
-                }
-            }
             if (fenceDone && !EgFlipPending() && !EgIsNearVblankDeadline() &&
                 InterlockedCompareExchange(&g_DfpHasJob, 0, 0) == 0 &&
                 InterlockedCompareExchange(&g_DfpBusy, 1, 0) == 0) {
                 if (InterlockedCompareExchange(&g_MdssDirectArmed, 0, 0) != 0) {
                     g_MdssDirectLatchedAddr = g_MdssDirectArmedAddr;
                     EgPromoteArmedPresentIds(a);
-                    { LONG prevDwmSeq0559 = InterlockedCompareExchange(&g_MdssDirectArmedDwmSeq, 0, 0);
-                      UINT prevDwmRen055I = (UINT)InterlockedCompareExchange(&g_MdssDirectArmedDwmRenderSeq, 0, 0);
-                      if (prevDwmSeq0559 != 0) EgDwmNotifyCompositorFlip(prevDwmSeq0559, prevDwmRen055I); }
                     InterlockedExchange(&g_MdssDirectArmed, 0);
                     InterlockedExchange(&g_MdssDirectArmSeq, 0);
                     EgMdssDirectClearSuperseded();
                 }
-                EgDirectFlipArmLocked(a, (ULONG)dSl, dIova, a->PrimaryAddress, TRUE, (LONG64)primDirectPid, dFenceIsDwm, dSubSeq, dFence);
+                EgDirectFlipArmLocked(a, (ULONG)dSl, dIova, a->PrimaryAddress, TRUE, (LONG64)primDirectPid);
                 InterlockedExchange(&g_DfpBusy, 0);
                 InterlockedIncrement(&g_DfpMpoImmediate);
             } else if (InterlockedCompareExchange(&g_DfpInit, 0, 0) != 0 &&
@@ -13757,8 +12189,6 @@ static NTSTATUS APIENTRY EgSetVidPnSourceAddressWithMultiPlaneOverlay3(
                 g_DfpSlot = (ULONG)dSl;
                 g_DfpIova = dIova;
                 g_DfpFence = dFence;
-                InterlockedExchange(&g_DfpFenceDwm, dFenceIsDwm ? 1 : 0);
-                g_DfpDwmSubSeq = dSubSeq;
                 g_DfpEpoch = a->Epoch;
                 g_DfpPrimAddr = a->PrimaryAddress;
                 g_DfpProc = NULL;
@@ -13777,10 +12207,12 @@ static NTSTATUS APIENTRY EgSetVidPnSourceAddressWithMultiPlaneOverlay3(
                 InterlockedExchange(&g_MdssDirectPending, 1);
                 InterlockedExchange(&g_MdssDirectMode, 1);
                 if (!wasPending) {
-                    InterlockedExchange(&g_MdssDirectPendHoldTicks, 0);
+                    InterlockedExchange(&g_MdssDirectHoldTicks, 0);
                 }
                 InterlockedIncrement(&g_DfpMpoDeferred);
-                EgDfpKickPublishedJob();
+                if (KeGetCurrentIrql() <= DISPATCH_LEVEL) {
+                    KeSetEvent(&g_DfpWakeEvent, 0, FALSE);
+                }
             }
         }
     }
@@ -13899,9 +12331,7 @@ NTSTATUS DriverEntry(PDRIVER_OBJECT driver, PUNICODE_STRING registry)
     KeInitializeEvent(&g_LogLock, SynchronizationEvent, TRUE);
     KeInitializeEvent(&g_LogWake, SynchronizationEvent, FALSE);
     KeInitializeEvent(&g_MdssDirectLock, SynchronizationEvent, TRUE);
-    EgDwmComposeInit();                     /* 0x0558: spinlock/event/DPC initialized exactly once */
-    EgHiWaitInit();                         /* 0x0559: high-res wait timer (EX_TIMER_HIGH_RESOLUTION) */
-    EgLog("dbygpu v2 Phase 5 driver entry (0x055I), build", 0x0562);
+    EgLog("dbygpu v2 Phase 5 driver entry, build", 0x0556);
     KeInitializeSpinLock(&g_DbyMsmLock);
     DbyMsmStateInit(&g_DbyMsmState);
     g_DbyMsmState.bo_cap_bytes = (ULONG64)EgComputeSharedGpuCommitLimit();

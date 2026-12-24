@@ -1,0 +1,131 @@
+; dbygpu.inf - WDDM 2.7 driver for Adreno 650 on Huawei MatePad 11 2021 (DBY-W09 / dby)
+; Aligned to 6S Pro (Adreno740.inf.ref) full KMD + D3D11 + D3D12 + Vulkan + OpenGL layout.
+
+[Version]
+Signature   = "$WINDOWS NT$"
+Class       = Display
+ClassGuid   = {4D36E968-E325-11CE-BFC1-08002BE10318}
+Provider    = %Provider%
+DriverVer   = 12/22/2026,2.19.5.12
+CatalogFile = dbygpu.cat
+PnpLockdown = 1
+
+[DestinationDirs]
+DefaultDestDir = 13
+DbyGpu_Kmd     = 13
+DbyGpu_Umd     = 11
+DbyGpu_Umd32   = 16425
+
+[SourceDisksNames]
+1 = %Disk%,,,
+
+[SourceDisksFiles]
+dbygpu.sys = 1
+dby_d3d11umd.dll = 1
+dby_d3d11umd_x64.dll = 1
+dby_d3d11umd_x86.dll = 1
+dby_d3d12umd.dll = 1
+dby_d3d12umd_x64.dll = 1
+dby_d3d12umd_x86.dll = 1
+vulkan_freedreno.dll = 1
+vulkan_freedreno_x64.dll = 1
+vulkan_freedreno_x86.dll = 1
+freedreno_icd.aarch64.json = 1
+freedreno_icd.x64.json = 1
+freedreno_icd.x86.json = 1
+dby_ogl.dll = 1
+dby_ogl_freedreno.dll = 1
+dby_ogl_freedreno_x64.dll = 1
+dby_ogl_zink.dll = 1
+dby_ogl_zink_x64.dll = 1
+dby_ogl_x86.dll = 1
+dby_ogl_freedreno_x86.dll = 1
+dby_ogl_zink_x86.dll = 1
+
+[Manufacturer]
+%Mfg% = DbyGpu,NTarm64.10.0...19041
+
+[DbyGpu.NTarm64.10.0...19041]
+%Desc% = DbyGpu_Inst,ROOT\ELISHGPU
+
+[DbyGpu_Inst]
+FeatureScore = CA
+CopyFiles    = DbyGpu_Kmd,DbyGpu_Umd,DbyGpu_Umd32
+AddReg       = DbyGpu_AddReg
+
+[DbyGpu_Kmd]
+dbygpu.sys
+
+[DbyGpu_Umd]
+dby_d3d11umd.dll,,,0x00004000
+dby_d3d11umd_x64.dll,,,0x00004000
+dby_d3d12umd.dll,,,0x00004000
+dby_d3d12umd_x64.dll,,,0x00004000
+vulkan_freedreno.dll,,,0x00004000
+vulkan_freedreno_x64.dll,,,0x00004000
+freedreno_icd.aarch64.json,,,0x00004000
+freedreno_icd.x64.json,,,0x00004000
+dby_ogl.dll,,,0x00004000
+dby_ogl_freedreno.dll,,,0x00004000
+dby_ogl_freedreno_x64.dll,,,0x00004000
+dby_ogl_zink.dll,,,0x00004000
+dby_ogl_zink_x64.dll,,,0x00004000
+
+[DbyGpu_Umd32]
+dby_d3d11umd_x86.dll,,,0x00004000
+dby_d3d12umd_x86.dll,,,0x00004000
+vulkan_freedreno_x86.dll,,,0x00004000
+freedreno_icd.x86.json,,,0x00004000
+dby_ogl_x86.dll,,,0x00004000
+dby_ogl_freedreno_x86.dll,,,0x00004000
+dby_ogl_zink_x86.dll,,,0x00004000
+
+[DbyGpu_AddReg]
+HKR,,InstalledDisplayDrivers,0x00010000,"dby_d3d11umd","dby_d3d12umd"
+HKR,,InstalledDisplayDriversWow,0x00010000,"dby_d3d11umd_x86","dby_d3d12umd_x86"
+HKR,,InstalledDisplayDriversX64,0x00010000,"dby_d3d11umd_x64","dby_d3d12umd_x64"
+HKR,,UserModeDriverName,0x00010000,"<>","dby_d3d11umd.dll","dby_d3d11umd.dll","dby_d3d12umd.dll"
+HKR,,UserModeDriverNameWow,0x00010000,"<>","dby_d3d11umd_x86.dll","dby_d3d11umd_x86.dll","dby_d3d12umd_x86.dll"
+HKR,,UserModeDriverNameX64,0x00010000,"<>","dby_d3d11umd_x64.dll","dby_d3d11umd_x64.dll","dby_d3d12umd_x64.dll"
+HKR,,UserModeDriverNameD3D12,0x00000000,"dby_d3d12umd.dll"
+HKR,,UserModeDriverNameD3D12Wow,0x00000000,"dby_d3d12umd_x86.dll"
+HKR,,UserModeDriverNameD3D12X64,0x00000000,"dby_d3d12umd_x64.dll"
+HKR,,OpenGLDriverName,0x00010000,"dby_ogl.dll"
+HKR,,OpenGLDriverNameWoW,0x00010000,"dby_ogl_x86.dll"
+HKR,,OpenGLFlags,0x00010001,0x00000003
+HKR,,OpenGLFlagsWoW,0x00010001,0x00000003
+HKR,,OpenGLVersion,0x00010001,0x00001000
+HKR,,OpenGLVersionWoW,0x00010001,0x00001000
+HKR,,HardwareInformation.ChipType,0x00000000,"Adreno 650"
+HKR,,HardwareInformation.AdapterString,0x00000000,"Adreno 650"
+HKR,,HardwareInformation.DacType,0x00000000,"Integrated RAMDAC"
+HKR,,HardwareInformation.BiosString,0x00000000,"A650.DBY.2026"
+HKR,,HardwareInformation.MemorySize,0x00010001,0x40000000
+HKR,,HardwareInformation.qwMemorySize,0x000B0001,0x00,0x00,0x00,0x40,0x00,0x00,0x00,0x00
+HKLM,"SOFTWARE\Khronos\Vulkan\Drivers","%11%\freedreno_icd.aarch64.json",0x00010001,0
+HKLM,"SOFTWARE\Khronos\Vulkan\Drivers","%11%\freedreno_icd.x64.json",0x00010001,0
+HKLM,"SOFTWARE\WOW6432Node\Khronos\Vulkan\Drivers","%16425%\freedreno_icd.x86.json",0x00010001,0
+HKR,,SoftGPUAdapter,0x00010001,1
+
+[DbyGpu_Inst.HW]
+AddReg = DbyGpu_HW_AddReg
+
+[DbyGpu_HW_AddReg]
+HKR,,SoftGPUAdapter,0x00010001,1
+
+[DbyGpu_Inst.Services]
+AddService = elishrgpu,0x00000002,DbyGpu_Svc
+
+[DbyGpu_Svc]
+DisplayName    = %Desc%
+ServiceType    = 1
+StartType      = 3
+ErrorControl   = 0
+LoadOrderGroup = Video
+ServiceBinary  = %13%\dbygpu.sys
+
+[Strings]
+Provider = "dby-gpu"
+Mfg      = "Qualcomm"
+Desc     = "Qualcomm Adreno 650 (DBY-W09)"
+Disk     = "Huawei MatePad 11 (DBY-W09) Adreno 650 GPU Driver Disk"

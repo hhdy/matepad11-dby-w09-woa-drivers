@@ -1,0 +1,25 @@
+{
+  "target": "DBY-W09 / SM8250 Kona / Adreno 650",
+  "kmd": {
+    "source": "dby-a650-sheng/src",
+    "chip_id": "0x06050002",
+    "gmem_size": 1048576,
+    "max_freq_hz": 587000000
+  },
+  "reference": {
+    "mesa": "ref/Adreno740-UMD-Mesa",
+    "dxvk": "ref/Adreno740-D3D11-DXVK",
+    "vkd3d": "ref/Adreno740-D3D12-VKD3D"
+  },
+  "artifacts": {
+    "d3d11": ["dby_d3d11umd.dll", "dby_d3d11umd_x64.dll", "dby_d3d11umd_x86.dll"],
+    "vulkan": ["vulkan_freedreno.dll", "vulkan_freedreno_x64.dll", "vulkan_freedreno_x86.dll"],
+    "d3d12": ["dby_d3d12umd.dll", "dby_d3d12umd_x64.dll", "dby_d3d12umd_x86.dll"]
+  },
+  "policy": {
+    "isolated_output": true,
+    "modify_reference_tree": false,
+    "deploy_automatically": false,
+    "github_upload_automatically": false
+  }
+}

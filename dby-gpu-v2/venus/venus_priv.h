@@ -7,6 +7,7 @@
 #include <ntstrsafe.h>
 #include "venus_regs.h"
 #include "win_iris_ioctl.h"
+#include "adreno740_dmabuf.h"
 
 #define VENUS_TAG                           'snVd'
 
@@ -19,6 +20,8 @@ C_ASSERT(sizeof(WIN_IRIS_OPEN_RESP) == 24);
 C_ASSERT(sizeof(WIN_IRIS_CLOSE_REQ) == 8);
 C_ASSERT(sizeof(WIN_IRIS_DECODE_REQ) == 24);
 C_ASSERT(sizeof(WIN_IRIS_DECODE_RESP) == 48);
+C_ASSERT(sizeof(WIN_IRIS_ATTACH_BUFS_REQ) == 136);
+C_ASSERT(sizeof(WIN_IRIS_ATTACH_BUFS_RESP) == 16);
 
 /* Common HFI packet headers */
 typedef struct _HFI_PKT_HDR {
@@ -51,4 +54,6 @@ VOID    VenusSmmuUnmapIova(ULONG iova, ULONG byteSize);
 /* Decoder session engine in venus_dec.c */
 VOID     VenusDecInit(VOID);
 VOID     VenusDecCleanupAll(VOID);
-NTSTATUS VenusDecHandleIoctl(ULONG code, PVOID sysBuf, ULONG inLen, ULONG outLen, ULONG *infoBytes);
+VOID     VenusDecCleanupFileObject(PFILE_OBJECT fileObject);
+NTSTATUS VenusDecHandleIoctl(PFILE_OBJECT fileObject, ULONG code, PVOID sysBuf,
+                             ULONG inLen, ULONG outLen, ULONG *infoBytes);

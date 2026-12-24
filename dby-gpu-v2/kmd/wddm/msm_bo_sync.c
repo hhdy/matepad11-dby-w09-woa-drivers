@@ -678,9 +678,6 @@ int DbyMsmHandleEscapeEx2(DBY_MSM_STATE *st, struct topazgpu_escape *esc, __u64 
     case TOPAZGPU_NR_SCANOUT_HINT:
         if (esc->size < sizeof(__u32)) { esc->ret = -22; return -22; }
         esc->ret = 0; return 0;
-    case TOPAZGPU_NR_MARK_REDIRECTED:   /* 0x055A: handled in EgEscape (needs PASSIVE acquire) */
-        if (esc->size < sizeof(struct topazgpu_mark_redirected)) { esc->ret = -22; return -22; }
-        esc->ret = 0; return 0;
     case TOPAZGPU_NR_WAIT_SCANOUT_IDLE:
         if (esc->size < sizeof(struct topazgpu_wait_scanout_idle)) { esc->ret = -22; return -22; }
         esc->ret = 0; return 0;

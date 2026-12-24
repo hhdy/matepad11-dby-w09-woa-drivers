@@ -275,34 +275,6 @@ HRESULT DXVK_IDXGIVkInteropDevice1_FlushRenderingCommands(ID3D11Device1 *device)
     }
 }
 
-HRESULT DXVK_IDXGIVkInteropDevice1_SyncSubmissionQueue(ID3D11Device1 *device)
-{
-    if (!device)
-        return E_INVALIDARG;
-    /* 0x055G: Ensure frame N's D3DKMTSubmitCommand has completely exited
-     * DxvkSubmissionQueue::submitCmdLists() (entered KMD & stamped RenderSeq)
-     * BEFORE DPIN snapshots DirectFence — WITHOUT waiting for GPU completion. */
-    try {
-        auto *d3d11Dev = static_cast<dxvk::D3D11Device *>(device);
-        auto *immCtx = d3d11Dev->GetContext();
-        if (!immCtx)
-            return E_FAIL;
-        dxvk::Rc<dxvk::DxvkDevice> dxvkDev = d3d11Dev->GetDXVKDevice();
-        if (dxvkDev == nullptr)
-            return E_FAIL;
-        {
-            auto lock = immCtx->LockContext();
-            immCtx->ExecuteFlush(dxvk::GpuFlushType::ExplicitFlush, nullptr, true);
-        }
-        dxvkDev->lockSubmission();
-        dxvkDev->unlockSubmission();
-        return S_OK;
-    } catch (const dxvk::DxvkError &e) {
-        dxvk::Logger::err(e.message());
-        return E_FAIL;
-    }
-}
-
 void DXVK_TrimMemory(ID3D11Device1 *device)
 {
     if (!device)

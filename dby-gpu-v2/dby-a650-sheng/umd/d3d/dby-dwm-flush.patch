@@ -1,0 +1,124 @@
+--- a/a740_d11_common.h
++++ b/a740_d11_common.h
+@@ -164,6 +164,8 @@
+     A740_VK_INSTANCE_FUNCS
+     A740_VK_DEVICE_FUNCS
+ #undef X
++    /* DBY: only a successfully presented DWM MPO device can pipeline ordinary flushes. */
++    volatile LONG dbyDwmMpo;
+ } A740D11Device;
+ 
+ typedef struct A740D11Resource {
+--- a/a740_dxgi.c
++++ b/a740_dxgi.c
+@@ -1265,6 +1265,13 @@
+     }
+     pArgs->Supported = TRUE;
+     return S_OK;
++}
++
++static BOOL dby_dwm_process(void) {
++    WCHAR path[MAX_PATH];
++    DWORD n = GetModuleFileNameW(NULL, path, MAX_PATH);
++    return n >= 8 && n < MAX_PATH && path[n-8] == L'\\' &&
++           lstrcmpiW(path + n - 7, L"dwm.exe") == 0;
+ }
+ 
+ static UINT a740_dxgi_mpo_compute_run_ahead(A740D11Device *device, A740D11Resource *first_res) {
+@@ -1438,6 +1445,11 @@
+                 cb.PresentPlaneCount = (DWORD)count;
+                 cb.ppPresentPlanes   = plane_ptrs;
+                 hr = device->dxgi_callbacks->pfnPresentMultiplaneOverlay1Cb(device->base.hRTDevice.handle, &cb);
++                if (hr != S_OK || !enabled_cnt) {
++                    InterlockedExchange(&device->dbyDwmMpo, 0);
++                } else if (!InterlockedCompareExchange(&device->dbyDwmMpo, 0, 0)) {
++                    InterlockedExchange(&device->dbyDwmMpo, dby_dwm_process() ? 1 : -1);
++                }
+             }
+             if (device->base.presentLockInit)
+                 LeaveCriticalSection(&device->base.kmCtxLock);
+--- a/a740_dxvk.h
++++ b/a740_dxvk.h
+@@ -29,6 +29,7 @@
+     ID3D11Device1 *device, const D3D11_TEXTURE2D_DESC1 *pDesc, VkImage vkImage,
+     BOOL isLinear, BOOL isOpened, ID3D11Texture2D **ppTexture2D);
+ HRESULT DXVK_IDXGIVkInteropDevice1_FlushRenderingCommands(ID3D11Device1 *device);
++HRESULT DBY_DxvkFlush(ID3D11Device1 *device, BOOL waitForSubmit);
+ void    DXVK_TrimMemory(ID3D11Device1 *device);
+ 
+ /* Zero-copy readback from DXVK D3D11Buffer (DYNAMIC/STAGING direct mapPtr, or staging copy fallback) */
+--- a/a740_dxvk.cpp
++++ b/a740_dxvk.cpp
+@@ -255,19 +255,24 @@
+ 
+ HRESULT DXVK_IDXGIVkInteropDevice1_FlushRenderingCommands(ID3D11Device1 *device)
+ {
++    return DBY_DxvkFlush(device, TRUE);
++}
++
++HRESULT DBY_DxvkFlush(ID3D11Device1 *device, BOOL waitForSubmit)
++{
+     if (!device)
+         return E_INVALIDARG;
+     /* Direct call into DXVK's immediate context — identical to
+      * D3D11VkInterop::FlushRenderingCommands(), avoiding per-Present COM
+      * QueryInterface/Release AND redundant LockSubmissionQueue()/ReleaseSubmissionQueue()
+-     * while guaranteeing vkQueueSubmit() has entered KMD and stamped Bo->LastFence. */
++     * preserving the synchronous submission boundary for all interop callers. */
+     try {
+         auto *d3d11Dev = static_cast<dxvk::D3D11Device *>(device);
+         auto *immCtx = d3d11Dev->GetContext();
+         if (!immCtx)
+             return E_FAIL;
+         auto lock = immCtx->LockContext();
+-        immCtx->ExecuteFlush(dxvk::GpuFlushType::ExplicitFlush, nullptr, true);
++        immCtx->ExecuteFlush(dxvk::GpuFlushType::ExplicitFlush, nullptr, waitForSubmit);
+         return S_OK;
+     } catch (const dxvk::DxvkError &e) {
+         dxvk::Logger::err(e.message());
+--- a/a740_device.c
++++ b/a740_device.c
+@@ -49,7 +49,7 @@
+  * window-drag jitter. Explicit CPU->GPU completion fences remain on Present,
+  * Blt1(Present), ReleaseResource (KeyedMutex), ResolveSharedResource, and
+  * DestroyResource(external_vk). */
+-static void a740_flush_context_impl(A740D11Device *device) {
++static void a740_flush_context_impl(A740D11Device *device, BOOL ordinary) {
+     if (!device || !device->base.pCtx1)
+         return;
+     if (device->base.pDev1 && FAILED(ID3D11Device1_GetDeviceRemovedReason(device->base.pDev1))) {
+@@ -58,7 +58,15 @@
+         return;
+     }
+     if (InterlockedCompareExchange(&device->has_shared_resources, 0, 0) != 0 && device->base.pDev1) {
+-        if (FAILED(DXVK_IDXGIVkInteropDevice1_FlushRenderingCommands(device->base.pDev1)))
++        /* D2D may issue many Flush calls inside a single composition pass.
++         * Always emit each chunk in FIFO order. Only the DWM intermediate
++         * path defers the CPU wait. MPO Present, ReleaseResource, Resolve,
++         * external retirement and trim retain the original submit barrier. */
++        BOOL pipeline = ordinary &&
++            InterlockedCompareExchange(&device->dbyDwmMpo, 0, 0) == 1 &&
++            !InterlockedCompareExchange(&device->base.presentInFlight, 0, 0) &&
++            device->base.presentFenceReady && !device->base.presentFenceDisabled;
++        if (FAILED(DBY_DxvkFlush(device->base.pDev1, !pipeline)))
+             ID3D11DeviceContext1_Flush(device->base.pCtx1);
+     } else {
+         ID3D11DeviceContext1_Flush(device->base.pCtx1);
+@@ -74,15 +82,14 @@
+ }
+ 
+ static VOID APIENTRY a740_flush(D3D10DDI_HDEVICE hDevice) {
+-    a740_flush_context_impl((A740D11Device *)hDevice.pDrvPrivate);
++    a740_flush_context_impl((A740D11Device *)hDevice.pDrvPrivate, FALSE);
+ }
+ 
+ static BOOL APIENTRY a740_flush11_1(D3D10DDI_HDEVICE hDevice, UINT FlushFlags) {
+-    (void)FlushFlags;
+     A740D11Device *device = (A740D11Device *)hDevice.pDrvPrivate;
+     if (!device || !device->base.pCtx1)
+         return FALSE;
+-    a740_flush_context_impl(device);
++    a740_flush_context_impl(device, (FlushFlags & ~D3D11_1DDI_FLUSH_UNLESS_NO_COMMANDS) == 0);
+     return TRUE;
+ }
+ 

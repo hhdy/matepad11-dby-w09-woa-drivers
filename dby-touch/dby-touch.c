@@ -182,6 +182,65 @@
 #define IOCTL_DBYPEN_SET_STATE   CTL_CODE(FILE_DEVICE_UNKNOWN, 0x810, METHOD_BUFFERED, FILE_ANY_ACCESS)
 #define IOCTL_DBYPEN_GET_STATS   CTL_CODE(FILE_DEVICE_UNKNOWN, 0x811, METHOD_BUFFERED, FILE_ANY_ACCESS)
 #define IOCTL_DBYHALL_GET_STATE  CTL_CODE(FILE_DEVICE_UNKNOWN, 0x820, METHOD_BUFFERED, FILE_ANY_ACCESS)
+/* DBY-W09 QUP2 SE0 RCG (gcc_qupv3_wrap2_s0_clk_src @ 0x0011E010, GPLL0_OUT_EVEN 300MHz src=6) */
+#define DBY_GCC_WRAP2_S0_PAGE    0x0011E000ULL
+#define DBY_GCC_WRAP2_S0_OFF     0x010u
+
+#define IOCTL_DBYTOUCH_GET_PERF  CTL_CODE(FILE_DEVICE_UNKNOWN, 0x830, METHOD_BUFFERED, FILE_ANY_ACCESS)
+
+typedef struct _DBY_TOUCH_PERF {
+    LONGLONG qpcFreq;
+    LONGLONG stall1x10Ticks;
+    LONGLONG totalStepTicks;
+    LONGLONG totalKeyTicks;
+    LONGLONG totalXferTicks;
+    LONGLONG totalProcTicks;
+    LONGLONG maxXferTicks;
+    LONGLONG lastXferTicks;
+    LONGLONG lastStepTicks;
+    LONGLONG totalXferIters;
+    ULONG    pollCnt;
+    ULONG    keyPollCnt;
+    ULONG    xferCnt;
+    ULONG    xferErrCnt;
+    ULONG    irqLowCnt;
+    ULONG    irqHighCnt;
+    ULONG    validFrmCnt;
+    ULONG    invalidFrmCnt;
+    ULONG    lastXferIters;
+    ULONG    lastXferLen;
+    ULONG    lastWaitUs;
+    ULONG    lastRetBranch;
+    ULONG    flags; /* bit0=fwOk bit1=afeReady bit2=baseReady bit3=touchActive bit4=spiFastClk bit5=spiFastFallback bit6=penDesired bit7=hallPenDocked */
+    ULONG    serMClkCfg;
+    ULONG    serSClkCfg;
+    ULONG    clkSel;
+    ULONG    seHw0;
+    ULONG    mIrqEn;
+    ULONG    rxWm;
+    ULONG    rxRfrWm;
+    ULONG    spiMaxTxWaitIters;
+    ULONG    totalXferStalls;
+    ULONG    lastXferStalls;
+    ULONG    rcgCmd;
+    ULONG    rcgCfg;
+    ULONG    rcgM;
+    ULONG    rcgN;
+    ULONG    rcgD;
+    ULONG    rcgDfs;
+    ULONG    rcgOrigCfg;
+    ULONG    boostStage;
+    ULONG    dfsCfg[8];
+    ULONG    dfsM[8];
+    ULONG    dfsN[8];
+    ULONG    chosenDfsIdx;
+    ULONG    chosenDfsHz;
+    LONGLONG xferTxTicks;
+    LONGLONG xferRxTicks;
+    LONGLONG xferStallTicks;
+    LONGLONG mmio100FenceTicks;
+    LONGLONG mmio100NoFenceTicks;
+} DBY_TOUCH_PERF;
 
 typedef struct _DBY_HALL_STATE {
     ULONG lidClosed;
@@ -449,6 +508,18 @@ typedef struct _DEV_CTX {
     ULONG       hallPenChanges;
     /* v1.0.0.32: Adaptive idle poll backoff + Silver-core affinity to keep big cores 100% free */
     LONGLONG    lastActiveAt;
+    /* v1.0.0.37: QUP2 SE0 RCG clock boost (32MHz from GPLL0_OUT_EVEN, matching HarmonyOS clk_summary) */
+    BOOLEAN     rcgSaved;
+    ULONG       rcgOrigCfg;
+    ULONG       rcgOrigM;
+    ULONG       rcgOrigN;
+    ULONG       rcgOrigD;
+    ULONG       spiBoostStage; /* 0=boot 1=boost/div2(probe) 2=boost/final */
+    ULONG       chosenDfsIdx;
+    ULONG       chosenDfsHz;
+    LONGLONG    qpcFreq;
+    /* Read-only perf diagnostics (IOCTL_DBYTOUCH_GET_PERF) */
+    DBY_TOUCH_PERF perf;
 } DEV_CTX, *PDEV_CTX;
 
 /* GUID_CONSOLE_DISPLAY_STATE {6fe69556-704a-47a0-8f24-c28d936fda47} */
@@ -485,6 +556,14 @@ static __forceinline ULONG RdSe(PDEV_CTX c, ULONG off) {
 
 static __forceinline VOID WrSe(PDEV_CTX c, ULONG off, ULONG v) {
     WRITE_REGISTER_ULONG((volatile ULONG *)(c->se + off), v);
+}
+
+static __forceinline ULONG RdSeNF(PDEV_CTX c, ULONG off) {
+    return READ_REGISTER_NOFENCE_ULONG((volatile ULONG *)(c->se + off));
+}
+
+static __forceinline VOID WrSeNF(PDEV_CTX c, ULONG off, ULONG v) {
+    WRITE_REGISTER_NOFENCE_ULONG((volatile ULONG *)(c->se + off), v);
 }
 
 static VOID DiagLog(PCSTR line)
@@ -633,7 +712,172 @@ static NTSTATUS GeniInit(PDEV_CTX c)
     WrSe(c, GENI_SER_M_CLK_CFG, (2u << 4) | 1u);
     WrSe(c, GENI_SER_S_CLK_CFG, (2u << 4) | 1u);
     c->spiFastClk = FALSE;
+    c->spiBoostStage = 0u;
+    c->chosenDfsIdx = 0u;
+    c->chosenDfsHz = 0u;
     return STATUS_SUCCESS;
+}
+
+static ULONG CalcRcg2Hz(ULONG cfg, ULONG mReg, ULONG nReg)
+{
+    ULONG src = (cfg >> 8) & 0x7u;
+    ULONG rawDiv = cfg & 0x1Fu;
+    ULONG hidDiv2 = (rawDiv == 0u) ? 2u : (rawDiv + 1u);
+    ULONG mode = (cfg >> 12) & 0x3u;
+    ULONGLONG parentHz = 0;
+    ULONGLONG hz;
+    if (cfg == 0u || cfg == 0xFFFFFFFFu) return 0u;
+    if (src == 0u) parentHz = 19200000ULL;
+    else if (src == 6u) parentHz = 300000000ULL;
+    else return 0u;
+    hz = (parentHz * 2ULL) / (ULONGLONG)hidDiv2;
+    if (mode == 2u) {
+        ULONG m = mReg & 0xFFFFu;
+        ULONG nMinusM = (~nReg) & 0xFFFFu;
+        ULONG n = m + nMinusM;
+        if (m == 0u || n == 0u) return 0u;
+        hz = (hz * (ULONGLONG)m) / (ULONGLONG)n;
+    }
+    return (hz > 0xFFFFFFFFULL) ? 0u : (ULONG)hz;
+}
+
+static VOID ReadS0DfsTable(ULONG dfsCfg[8], ULONG dfsM[8], ULONG dfsN[8])
+{
+    PHYSICAL_ADDRESS pa;
+    PUCHAR p;
+    ULONG i;
+    for (i = 0; i < 8u; i++) dfsCfg[i] = dfsM[i] = dfsN[i] = 0xDEADBEEFu;
+    pa.QuadPart = (LONGLONG)DBY_GCC_WRAP2_S0_PAGE;
+    p = (PUCHAR)MmMapIoSpaceEx(pa, 0x1000u, PAGE_READWRITE | PAGE_NOCACHE);
+    if (p) {
+        PUCHAR base = p + DBY_GCC_WRAP2_S0_OFF;
+        for (i = 0; i < 8u; i++) {
+            dfsCfg[i] = READ_REGISTER_ULONG((volatile ULONG *)(base + 0x1Cu + 4u * i));
+            dfsM[i]   = READ_REGISTER_ULONG((volatile ULONG *)(base + 0x5Cu + 4u * i));
+            dfsN[i]   = READ_REGISTER_ULONG((volatile ULONG *)(base + 0x9Cu + 4u * i));
+        }
+        MmUnmapIoSpace(p, 0x1000u);
+    }
+}
+
+static BOOLEAN SelectDfsClock(PDEV_CTX c, ULONG maxHz, ULONG *outIdx, ULONG *outHz)
+{
+    ULONG dfsCfg[8], dfsM[8], dfsN[8];
+    ULONG i, bestIdx = 0u, bestHz = 0u;
+    ReadS0DfsTable(dfsCfg, dfsM, dfsN);
+    for (i = 0; i < 8u; i++) {
+        ULONG hz = CalcRcg2Hz(dfsCfg[i], dfsM[i], dfsN[i]);
+        CHAR dm[128];
+        RtlStringCbPrintfA(dm, sizeof(dm), "v38 DFS[%lu]: cfg=%08X m=%04X n=%04X -> %luHz",
+            i, dfsCfg[i], dfsM[i] & 0xFFFFu, dfsN[i] & 0xFFFFu, hz);
+        DiagLog(dm);
+        if (hz > 19200000u && hz <= maxHz && hz > bestHz) {
+            bestHz = hz;
+            bestIdx = i;
+        }
+    }
+    if (bestIdx == 0u || bestHz == 0u) return FALSE;
+    *outIdx = bestIdx;
+    *outHz = bestHz;
+    /* Safely switch SE_GENI_CLK_SEL while serial engine is idle */
+    WrSe(c, GENI_SER_M_CLK_CFG, (2u << 4)); /* disable SER_CLK during switch */
+    WrSe(c, GENI_SER_S_CLK_CFG, (2u << 4));
+    KeMemoryBarrier();
+    WrSe(c, GENI_CLK_SEL, bestIdx);
+    KeMemoryBarrier();
+    WrSe(c, GENI_SER_M_CLK_CFG, (2u << 4) | 1u);
+    WrSe(c, GENI_SER_S_CLK_CFG, (2u << 4) | 1u);
+    c->spiFastClk = FALSE;
+    c->chosenDfsIdx = bestIdx;
+    c->chosenDfsHz = bestHz;
+    {
+        CHAR lm[96];
+        RtlStringCbPrintfA(lm, sizeof(lm), "v38 DFS selected slot %lu (%luHz) div=2", bestIdx, bestHz);
+        DiagLog(lm);
+    }
+    return TRUE;
+}
+
+static VOID ReadS0Rcg(PDEV_CTX c, ULONG *cmd, ULONG *cfg, ULONG *m, ULONG *n, ULONG *d, ULONG *dfs)
+{
+    PHYSICAL_ADDRESS pa;
+    PUCHAR p;
+    UNREFERENCED_PARAMETER(c);
+    *cmd = *cfg = *m = *n = *d = *dfs = 0xDEADBEEFu;
+    pa.QuadPart = (LONGLONG)DBY_GCC_WRAP2_S0_PAGE;
+    p = (PUCHAR)MmMapIoSpaceEx(pa, 0x1000u, PAGE_READWRITE | PAGE_NOCACHE);
+    if (p) {
+        volatile ULONG *r = (volatile ULONG *)(p + DBY_GCC_WRAP2_S0_OFF);
+        *cmd = READ_REGISTER_ULONG(r + 0);
+        *cfg = READ_REGISTER_ULONG(r + 1);
+        *m   = READ_REGISTER_ULONG(r + 2);
+        *n   = READ_REGISTER_ULONG(r + 3);
+        *d   = READ_REGISTER_ULONG(r + 4);
+        *dfs = READ_REGISTER_ULONG(r + 5);
+        MmUnmapIoSpace(p, 0x1000u);
+    }
+}
+
+/* Match dby-bt.c SetS6Clock: program gcc_qupv3_wrap2_s0_clk_src (@0x11E010) from GPLL0_OUT_EVEN (300MHz, src=6). */
+static BOOLEAN SetS0Clock(PDEV_CTX c, ULONG m, ULONG n, ULONG hz)
+{
+    PHYSICAL_ADDRESS pa;
+    PUCHAR p;
+    BOOLEAN ok = FALSE;
+    pa.QuadPart = (LONGLONG)DBY_GCC_WRAP2_S0_PAGE;
+    p = (PUCHAR)MmMapIoSpaceEx(pa, 0x1000u, PAGE_READWRITE | PAGE_NOCACHE);
+    if (p) {
+        volatile ULONG *r = (volatile ULONG *)(p + DBY_GCC_WRAP2_S0_OFF);
+        ULONG cmd0 = READ_REGISTER_ULONG(r + 0);
+        ULONG cfg0 = READ_REGISTER_ULONG(r + 1);
+        ULONG dfs  = READ_REGISTER_ULONG(r + 5);
+        ULONG t;
+        CHAR lm[160];
+        if (!c->rcgSaved) {
+            c->rcgOrigCfg = cfg0;
+            c->rcgOrigM   = READ_REGISTER_ULONG(r + 2);
+            c->rcgOrigN   = READ_REGISTER_ULONG(r + 3);
+            c->rcgOrigD   = READ_REGISTER_ULONG(r + 4);
+            c->rcgSaved   = TRUE;
+        }
+        if (!(dfs & 1u) && !(cmd0 & 1u)) {
+            WRITE_REGISTER_ULONG(r + 2, m);
+            WRITE_REGISTER_ULONG(r + 3, (~(n - m)) & 0xFFFFu);
+            WRITE_REGISTER_ULONG(r + 4, (~n) & 0xFFFFu);
+            WRITE_REGISTER_ULONG(r + 1, (cfg0 & ~0x37FFu) | 1u | (6u << 8) | 0x2000u);
+            KeMemoryBarrier();
+            WRITE_REGISTER_ULONG(r + 0, cmd0 | 1u);
+            for (t = 0; t < 500u && (READ_REGISTER_ULONG(r + 0) & 1u); t++) KeStallExecutionProcessor(1);
+            ok = !(READ_REGISTER_ULONG(r + 0) & 1u);
+        }
+        RtlStringCbPrintfA(lm, sizeof(lm), "v37 RCG0 %luHz: cmd=%08X cfg=%08X->%08X dfs=%08X %s",
+            hz, cmd0, cfg0, READ_REGISTER_ULONG(r + 1), dfs, ok ? "ok" : "SKIP/FAIL");
+        DiagLog(lm);
+        MmUnmapIoSpace(p, 0x1000u);
+    }
+    return ok;
+}
+
+static VOID RestoreS0Clock(PDEV_CTX c)
+{
+    PHYSICAL_ADDRESS pa;
+    PUCHAR p;
+    if (!c->rcgSaved) return;
+    pa.QuadPart = (LONGLONG)DBY_GCC_WRAP2_S0_PAGE;
+    p = (PUCHAR)MmMapIoSpaceEx(pa, 0x1000u, PAGE_READWRITE | PAGE_NOCACHE);
+    if (p) {
+        volatile ULONG *r = (volatile ULONG *)(p + DBY_GCC_WRAP2_S0_OFF);
+        ULONG t;
+        WRITE_REGISTER_ULONG(r + 2, c->rcgOrigM);
+        WRITE_REGISTER_ULONG(r + 3, c->rcgOrigN);
+        WRITE_REGISTER_ULONG(r + 4, c->rcgOrigD);
+        WRITE_REGISTER_ULONG(r + 1, c->rcgOrigCfg);
+        KeMemoryBarrier();
+        WRITE_REGISTER_ULONG(r + 0, READ_REGISTER_ULONG(r + 0) | 1u);
+        for (t = 0; t < 500u && (READ_REGISTER_ULONG(r + 0) & 1u); t++) KeStallExecutionProcessor(1);
+        DiagLog("v37 RCG0 restored to boot default");
+        MmUnmapIoSpace(p, 0x1000u);
+    }
 }
 
 static VOID GeniSetSpiDiv(PDEV_CTX c, ULONG div)
@@ -645,51 +889,152 @@ static VOID GeniSetSpiDiv(PDEV_CTX c, ULONG div)
 
 static NTSTATUS GeniXfer(PDEV_CTX c, const UCHAR *tx, UCHAR *rx, ULONG len)
 {
-    ULONG txw = 0, words = (len + 3u) / 4u, got = 0, st, spin = 0;
+    ULONG txw = 0, words = (len + 3u) / 4u, got = 0, st = 0, spin = 0;
+    ULONG stalls = 0, iters = 0;
+    LARGE_INTEGER t0, t1, ta, tb;
+    LONGLONG txAcc = 0, rxAcc = 0, stAcc = 0;
+    BOOLEAN track = (len >= NVT_FRAME_LEN);
 
     if (len == 0) return STATUS_INVALID_PARAMETER;
+    if (track) t0 = KeQueryPerformanceCounter(NULL);
     WrSe(c, SE_GENI_M_IRQ_CLEAR, 0xFFFFFFFFu);
-    WrSe(c, SE_SPI_TX_TRANS_LEN, len);
-    WrSe(c, SE_SPI_RX_TRANS_LEN, rx ? len : 0u);
+    WrSeNF(c, SE_SPI_TX_TRANS_LEN, len);
+    WrSeNF(c, SE_SPI_RX_TRANS_LEN, rx ? len : 0u);
     WrSe(c, SE_GENI_M_CMD0, (rx ? SPI_FULL_DUPLEX : SPI_TX_ONLY) << 27);
 
-    for (;;) {
-        while (txw < words && (RdSe(c, SE_GENI_TX_FIFO_STATUS) & TX_FIFO_WC_MSK) < FIFO_DEPTH - 1u) {
-            ULONG w = 0, b;
-            for (b = 0; b < 4u && txw * 4u + b < len; b++) {
-                w |= (ULONG)tx[txw * 4u + b] << (8u * b);
+    /* Prime TX FIFO immediately so wire transfer begins right away */
+    {
+        ULONG space = (words < FIFO_DEPTH - 1u) ? words : (FIFO_DEPTH - 1u);
+        ULONG n;
+        if (track) ta = KeQueryPerformanceCounter(NULL);
+        for (n = 0; n < space; n++) {
+            ULONG off = txw * 4u, w;
+            if (off + 4u <= len) {
+                w = (ULONG)tx[off] | ((ULONG)tx[off + 1u] << 8) |
+                    ((ULONG)tx[off + 2u] << 16) | ((ULONG)tx[off + 3u] << 24);
+            } else {
+                ULONG b;
+                w = 0u;
+                for (b = 0; b < 4u && off + b < len; b++) w |= (ULONG)tx[off + b] << (8u * b);
             }
-            WrSe(c, SE_GENI_TX_FIFOn, w);
+            WrSeNF(c, SE_GENI_TX_FIFOn, w);
             txw++;
         }
-        st = RdSe(c, SE_GENI_M_IRQ_STATUS);
-        if (rx) {
-            ULONG wc = RdSe(c, SE_GENI_RX_FIFO_STATUS) & RX_FIFO_WC_MSK, k;
-            for (k = 0; k < wc; k++) {
-                ULONG w = RdSe(c, SE_GENI_RX_FIFOn), b;
-                for (b = 0; b < 4u && got < len; b++, got++) {
-                    rx[got] = (UCHAR)(w >> (8u * b));
+        if (track) {
+            tb = KeQueryPerformanceCounter(NULL);
+            txAcc += (tb.QuadPart - ta.QuadPart);
+        }
+    }
+
+    for (;;) {
+        ULONG didWork = 0u;
+        BOOLEAN ioDone;
+        iters++;
+
+        /* 1. Drain RX first so SPI wire keeps shifting while we read back words */
+        if (rx && got < len) {
+            ULONG wc;
+            if (track) ta = KeQueryPerformanceCounter(NULL);
+            wc = RdSeNF(c, SE_GENI_RX_FIFO_STATUS) & RX_FIFO_WC_MSK;
+            if (wc > 0u) {
+                ULONG k;
+                for (k = 0; k < wc; k++) {
+                    ULONG w = RdSeNF(c, SE_GENI_RX_FIFOn);
+                    if (got + 4u <= len) {
+                        rx[got]      = (UCHAR)(w);
+                        rx[got + 1u] = (UCHAR)(w >> 8);
+                        rx[got + 2u] = (UCHAR)(w >> 16);
+                        rx[got + 3u] = (UCHAR)(w >> 24);
+                        got += 4u;
+                    } else {
+                        ULONG b;
+                        for (b = 0; b < 4u && got < len; b++, got++) {
+                            rx[got] = (UCHAR)(w >> (8u * b));
+                        }
+                    }
                 }
+                didWork = 1u;
             }
-            if (st & (M_RX_FIFO_WM | M_RX_FIFO_LAST)) {
-                WrSe(c, SE_GENI_M_IRQ_CLEAR, st & (M_RX_FIFO_WM | M_RX_FIFO_LAST));
+            if (track) {
+                tb = KeQueryPerformanceCounter(NULL);
+                rxAcc += (tb.QuadPart - ta.QuadPart);
             }
         }
-        if (st & M_TX_FIFO_WM) WrSe(c, SE_GENI_M_IRQ_CLEAR, M_TX_FIFO_WM);
-        if (st & M_CMD_ERR_MASK) {
-            if (RdSe(c, GENI_STATUS) & 1u) {
-                WrSe(c, SE_GENI_M_CMD_CTRL_REG, 1u << 2);
-                KeStallExecutionProcessor(100);
+
+        /* 2. Refill TX FIFO burst without reading M_IRQ_STATUS afterward (avoids read-after-write bridge stall) */
+        if (txw < words) {
+            ULONG txwc;
+            if (track) ta = KeQueryPerformanceCounter(NULL);
+            txwc = RdSeNF(c, SE_GENI_TX_FIFO_STATUS) & TX_FIFO_WC_MSK;
+            if (txwc < FIFO_DEPTH - 1u) {
+                ULONG space = (FIFO_DEPTH - 1u) - txwc;
+                ULONG rem = words - txw;
+                ULONG n;
+                if (space > rem) space = rem;
+                for (n = 0; n < space; n++) {
+                    ULONG off = txw * 4u, w;
+                    if (off + 4u <= len) {
+                        w = (ULONG)tx[off] | ((ULONG)tx[off + 1u] << 8) |
+                            ((ULONG)tx[off + 2u] << 16) | ((ULONG)tx[off + 3u] << 24);
+                    } else {
+                        ULONG b;
+                        w = 0u;
+                        for (b = 0; b < 4u && off + b < len; b++) w |= (ULONG)tx[off + b] << (8u * b);
+                    }
+                    WrSeNF(c, SE_GENI_TX_FIFOn, w);
+                    txw++;
+                }
+                didWork = 1u;
             }
-            WrSe(c, SE_GENI_M_IRQ_CLEAR, 0xFFFFFFFFu);
-            return STATUS_IO_DEVICE_ERROR;
+            if (track) {
+                tb = KeQueryPerformanceCounter(NULL);
+                txAcc += (tb.QuadPart - ta.QuadPart);
+            }
         }
-        if ((st & M_CMD_DONE) && txw >= words && (!rx || got >= len)) {
-            WrSe(c, SE_GENI_M_IRQ_CLEAR, 0xFFFFFFFFu);
-            return STATUS_SUCCESS;
+
+        /* 3. Only poll M_IRQ_STATUS when transfer I/O is finished (or every 32nd iter for error check).
+         *    Zero in-loop M_IRQ_CLEAR writes; final M_CMD_DONE clears all bits once. */
+        ioDone = (txw >= words && (!rx || got >= len));
+        if (ioDone || ((iters & 0x1Fu) == 0u)) {
+            st = RdSeNF(c, SE_GENI_M_IRQ_STATUS);
+            if (st & M_CMD_ERR_MASK) {
+                if (RdSe(c, GENI_STATUS) & 1u) {
+                    WrSe(c, SE_GENI_M_CMD_CTRL_REG, 1u << 2);
+                    KeStallExecutionProcessor(100);
+                }
+                WrSe(c, SE_GENI_M_IRQ_CLEAR, 0xFFFFFFFFu);
+                return STATUS_IO_DEVICE_ERROR;
+            }
+            if (ioDone && (st & M_CMD_DONE)) {
+                WrSe(c, SE_GENI_M_IRQ_CLEAR, 0xFFFFFFFFu);
+                if (track) {
+                    LONGLONG dt;
+                    t1 = KeQueryPerformanceCounter(NULL);
+                    dt = t1.QuadPart - t0.QuadPart;
+                    c->perf.lastXferTicks = dt;
+                    c->perf.lastXferIters = iters;
+                    c->perf.lastXferStalls = stalls;
+                    c->perf.lastXferLen = len;
+                    c->perf.totalXferIters += iters;
+                    c->perf.totalXferStalls += stalls;
+                    c->perf.xferTxTicks += txAcc;
+                    c->perf.xferRxTicks += rxAcc;
+                    c->perf.xferStallTicks += stAcc;
+                    if (dt > c->perf.maxXferTicks) c->perf.maxXferTicks = dt;
+                }
+                return STATUS_SUCCESS;
+            }
         }
         if (++spin > 800000u) break;
-        KeStallExecutionProcessor(1);
+        if (!didWork) {
+            if (track) ta = KeQueryPerformanceCounter(NULL);
+            stalls++;
+            KeStallExecutionProcessor(1);
+            if (track) {
+                tb = KeQueryPerformanceCounter(NULL);
+                stAcc += (tb.QuadPart - ta.QuadPart);
+            }
+        }
     }
 
     WrSe(c, SE_GENI_M_CMD_CTRL_REG, 1u << 2);
@@ -2188,6 +2533,57 @@ static VOID BlCtrlIoctl(WDFQUEUE q, WDFREQUEST r, size_t outLen, size_t inLen, U
             st = STATUS_SUCCESS;
         }
         break;
+    case IOCTL_DBYTOUCH_GET_PERF:
+        if (outLen < sizeof(DBY_TOUCH_PERF)) { st = STATUS_BUFFER_TOO_SMALL; break; }
+        st = WdfRequestRetrieveOutputBuffer(r, sizeof(DBY_TOUCH_PERF), &buf, &sz);
+        if (NT_SUCCESS(st)) {
+            DBY_TOUCH_PERF *po = (DBY_TOUCH_PERF *)buf;
+            LARGE_INTEGER freq, s0, s1;
+            ULONG k;
+            RtlCopyMemory(po, &c->perf, sizeof(DBY_TOUCH_PERF));
+            (VOID)KeQueryPerformanceCounter(&freq);
+            po->qpcFreq = freq.QuadPart;
+            s0 = KeQueryPerformanceCounter(NULL);
+            for (k = 0; k < 10u; k++) KeStallExecutionProcessor(1);
+            s1 = KeQueryPerformanceCounter(NULL);
+            po->stall1x10Ticks = s1.QuadPart - s0.QuadPart;
+            po->flags = (c->fwOk ? 1u : 0u) |
+                        (c->afeReady ? 2u : 0u) |
+                        (c->baseReady ? 4u : 0u) |
+                        (c->touchActive ? 8u : 0u) |
+                        (c->spiFastClk ? 16u : 0u) |
+                        (c->spiFastFallback ? 32u : 0u) |
+                        (c->penDesired ? 64u : 0u) |
+                        (c->hallPenDocked ? 128u : 0u);
+            if (c->se) {
+                volatile ULONG sink = 0;
+                po->serMClkCfg = RdSe(c, GENI_SER_M_CLK_CFG);
+                po->serSClkCfg = RdSe(c, GENI_SER_S_CLK_CFG);
+                po->clkSel     = RdSe(c, GENI_CLK_SEL);
+                po->seHw0      = RdSe(c, SE_HW_PARAM_0);
+                po->mIrqEn     = RdSe(c, SE_GENI_M_IRQ_EN);
+                po->rxWm       = RdSe(c, SE_GENI_RX_WATERMARK_REG);
+                po->rxRfrWm    = RdSe(c, SE_GENI_RX_RFR_WATERMARK);
+                s0 = KeQueryPerformanceCounter(NULL);
+                for (k = 0; k < 100u; k++) sink ^= RdSe(c, SE_HW_PARAM_0);
+                s1 = KeQueryPerformanceCounter(NULL);
+                po->mmio100FenceTicks = s1.QuadPart - s0.QuadPart;
+                s0 = KeQueryPerformanceCounter(NULL);
+                for (k = 0; k < 100u; k++) sink ^= RdSeNF(c, SE_HW_PARAM_0);
+                s1 = KeQueryPerformanceCounter(NULL);
+                po->mmio100NoFenceTicks = s1.QuadPart - s0.QuadPart;
+                UNREFERENCED_PARAMETER(sink);
+            }
+            ReadS0Rcg(c, &po->rcgCmd, &po->rcgCfg, &po->rcgM, &po->rcgN, &po->rcgD, &po->rcgDfs);
+            ReadS0DfsTable(po->dfsCfg, po->dfsM, po->dfsN);
+            po->rcgOrigCfg = c->rcgOrigCfg;
+            po->boostStage = c->spiBoostStage;
+            po->chosenDfsIdx = c->chosenDfsIdx;
+            po->chosenDfsHz = c->chosenDfsHz;
+            WdfRequestSetInformation(r, sizeof(DBY_TOUCH_PERF));
+            st = STATUS_SUCCESS;
+        }
+        break;
     default:
         st = STATUS_INVALID_DEVICE_REQUEST;
         break;
@@ -2878,6 +3274,7 @@ static VOID BringUp(PDEV_CTX c)
             }
         }
     }
+    c->perf.validFrmCnt++;
     c->deadFrames = 0;
     if (c->fwOk && c->penDesired) {
         c->penCmdPending = TRUE;
@@ -2887,21 +3284,27 @@ static VOID BringUp(PDEV_CTX c)
 
 static ULONG DbyPollStep(PDEV_CTX c)
 {
-    LARGE_INTEGER now;
+    LARGE_INTEGER now, tStep0, t0, t1;
     NTSTATUS st;
-    ULONG i, found;
+    ULONG i, found, retUs = 25000u, retBranch = 0u;
     BOOLEAN freeze = FALSE;
     NVT_CONTACT cur[MAX_CONTACTS];
 
     if (!c->se) return 20000u;
+    tStep0 = KeQueryPerformanceCounter(NULL);
+    c->perf.pollCnt++;
     KeQuerySystemTimePrecise(&now);
 
     /* Poll physical Volume Up / Volume Down / Power Key + all 3 Hall sensors every ~24 ms regardless of timer rate */
     if ((now.QuadPart - c->lastKeyPoll) >= 240000LL) {
+        t0 = KeQueryPerformanceCounter(NULL);
         c->lastKeyPoll = now.QuadPart;
         PollVolumeKeys(c, now.QuadPart);
         PollHallLid(c, now.QuadPart);
         PollHallAccessories(c, now.QuadPart);
+        t1 = KeQueryPerformanceCounter(NULL);
+        c->perf.totalKeyTicks += (t1.QuadPart - t0.QuadPart);
+        c->perf.keyPollCnt++;
     }
 
     /* Suppress touch input & hold NT36523 in reset while screen is off or device is in D3 standby */
@@ -2959,6 +3362,7 @@ static ULONG DbyPollStep(PDEV_CTX c)
     }
 
     if (c->afeReady && !ReadIrqLow(c)) {
+        c->perf.irqHighCnt++;
         c->irqHighTicks++;
         if (c->touchActive && c->irqHighTicks == 25u && !c->irqWarned) {
             c->irqWarned = TRUE;
@@ -2973,6 +3377,7 @@ static ULONG DbyPollStep(PDEV_CTX c)
         /* Periodic ~4.8s health probe if IRQ stayed high */
         c->irqHighTicks = 0u;
     } else {
+        if (c->afeReady) c->perf.irqLowCnt++;
         c->irqHighTicks = 0u;
         c->irqWarned = FALSE;
     }
@@ -2982,7 +3387,12 @@ static ULONG DbyPollStep(PDEV_CTX c)
         ULONG frameLen = NVT_FRAME_LEN;
         RtlZeroMemory(c->spiTx, frameLen);
         c->spiTx[0] = NVT_CMD_GET_FRAME;
+        t0 = KeQueryPerformanceCounter(NULL);
         st = GeniXfer(c, c->spiTx, c->spiRx, frameLen);
+        t1 = KeQueryPerformanceCounter(NULL);
+        c->perf.totalXferTicks += (t1.QuadPart - t0.QuadPart);
+        c->perf.xferCnt++;
+        if (!NT_SUCCESS(st)) c->perf.xferErrCnt++;
         if (NT_SUCCESS(st) && c->penDesired && c->postC2LogCnt < 6u) {
             CHAR pm[160];
             c->postC2LogCnt++;
@@ -3154,6 +3564,7 @@ static ULONG DbyPollStep(PDEV_CTX c)
         }
     }
     if (!NT_SUCCESS(st) || NvtPenFrame(c->spiRx) || !NvtFrameValid(c->spiRx)) {
+        c->perf.invalidFrmCnt++;
         if (NT_SUCCESS(st) && c->penDesired && !NvtFrameValid(c->spiRx)) {
             static ULONG nonAfeLogCnt = 0;
             if (nonAfeLogCnt < 6u) {
@@ -3174,12 +3585,34 @@ static ULONG DbyPollStep(PDEV_CTX c)
             !(NvtStatusValid(c->spiRx) ||
               (c->spiRx[0] == 0xFFu && c->spiRx[1] == 0xFFu &&
                (UCHAR)((c->spiRx[2] & 0xBFu) + c->spiRx[3] + c->spiRx[4] + c->spiRx[5]) == 0u))) {
-            if (c->spiFastClk && ++c->spiFailStreak >= 3u) {
-                GeniSetSpiDiv(c, 2u);
+            if ((c->spiFastClk || c->spiBoostStage >= 1u) && ++c->spiFailStreak >= 3u) {
+                if (c->spiBoostStage == 2u && c->spiFastClk) {
+                    GeniSetSpiDiv(c, 2u);
+                    c->spiBoostStage = 1u;
+                    c->spiFailStreak = 0u;
+                    c->deadFrames = 0u;
+                    DiagLog("v38 SPI fail at DFS div=1 -> step back div=2");
+                    goto rearm;
+                }
+                if (c->chosenDfsIdx != 0u) {
+                    WrSe(c, GENI_SER_M_CLK_CFG, (1u << 4));
+                    WrSe(c, GENI_SER_S_CLK_CFG, (1u << 4));
+                    KeMemoryBarrier();
+                    WrSe(c, GENI_CLK_SEL, 0u);
+                    KeMemoryBarrier();
+                    WrSe(c, GENI_SER_M_CLK_CFG, (1u << 4) | 1u);
+                    WrSe(c, GENI_SER_S_CLK_CFG, (1u << 4) | 1u);
+                    c->chosenDfsIdx = 0u;
+                    c->chosenDfsHz = 0u;
+                } else if (c->spiBoostStage >= 1u) {
+                    RestoreS0Clock(c);
+                }
+                GeniSetSpiDiv(c, 1u);
+                c->spiBoostStage = 0u;
                 c->spiFastFallback = TRUE;
                 c->spiFailStreak = 0u;
                 c->deadFrames = 0u;
-                DiagLog("v28 SPI fail at 19.2MHz (div=1) -> auto fallback 9.6MHz (div=2)");
+                DiagLog("v38 SPI fail -> reverted to DFS[0] div=1");
                 goto rearm;
             }
             if (++c->spiFailStreak >= 6u && c->touchActive) {
@@ -3198,6 +3631,7 @@ static ULONG DbyPollStep(PDEV_CTX c)
         goto rearm;
     }
 
+    c->perf.validFrmCnt++;
     c->deadFrames = 0;
     c->spiFailStreak = 0;
     if (!c->afeReady) {
@@ -3205,7 +3639,7 @@ static ULONG DbyPollStep(PDEV_CTX c)
         DiagLog("AFE frame ready (v2 baseline warmup)");
         if (!c->spiFastFallback && !c->spiFastClk) {
             GeniSetSpiDiv(c, 1u);
-            DiagLog("v28 SPI clock boosted to 19.2MHz (div=1)");
+            DiagLog("v28 SPI clock boosted to boot div=1");
         }
     }
 
@@ -3222,6 +3656,45 @@ static ULONG DbyPollStep(PDEV_CTX c)
             DiagLog("Dynamic baseline ready");
         }
         goto rearm;
+    }
+
+    /* v38: After baseline warmup succeeds cleanly, switch DFS slot (prefer 32MHz HarmonyOS rate) and auto-pick safe div */
+    if (!c->spiFastFallback) {
+        if (c->spiBoostStage == 0u) {
+            ULONG cmd, cfg, m, n, d, dfs;
+            ReadS0Rcg(c, &cmd, &cfg, &m, &n, &d, &dfs);
+            if (dfs & 1u) {
+                ULONG idx = 0u, hz = 0u;
+                if (SelectDfsClock(c, 33000000u, &idx, &hz)) {
+                    c->spiBoostStage = 1u;
+                } else {
+                    c->spiFastFallback = TRUE;
+                    DiagLog("v38 DFS: no slot in (19.2, 33]MHz");
+                }
+            } else {
+                if (SetS0Clock(c, 8u, 75u, 32000000u)) {
+                    GeniSetSpiDiv(c, 2u);
+                    c->spiBoostStage = 1u;
+                } else {
+                    c->spiFastFallback = TRUE;
+                }
+            }
+            goto rearm;
+        } else if (c->spiBoostStage == 1u && c->qpcFreq > 0) {
+            LONGLONG xferUs = (c->perf.lastXferTicks * 1000000LL) / c->qpcFreq;
+            CHAR bm[128];
+            /* Never step 32MHz DFS[1] down to div=1 (32MHz exceeds NT36523 16MHz max and failed on v38) */
+            if (c->chosenDfsHz <= 20000000u && xferUs >= 2800LL) {
+                GeniSetSpiDiv(c, 1u);
+                RtlStringCbPrintfA(bm, sizeof(bm), "v39 DFS[%lu]=%luHz div=2 xfer=%lldus -> div=1",
+                    c->chosenDfsIdx, c->chosenDfsHz, xferUs);
+            } else {
+                RtlStringCbPrintfA(bm, sizeof(bm), "v39 DFS[%lu]=%luHz div=2 xfer=%lldus (locked div=2)",
+                    c->chosenDfsIdx, c->chosenDfsHz, xferUs);
+            }
+            c->spiBoostStage = 2u;
+            DiagLog(bm);
+        }
     }
 
     {
@@ -3414,32 +3887,38 @@ static ULONG DbyPollStep(PDEV_CTX c)
     }
 
 rearm:
-    if (c->blOff || c->dispOff || c->inD3) return 100000u; /* 100ms low-power key-only wake poll */
-    if (!c->afeReady) return 20000u;
-    if (!c->baseReady) return 5000u;
-    if (c->penDesired && !c->hallPenDocked && (c->penTipDown || c->penPalmHoldTicks > 0u)) {
+    if (c->blOff || c->dispOff || c->inD3) { retUs = 100000u; retBranch = 1u; }
+    else if (!c->afeReady) { retUs = 20000u; retBranch = 2u; }
+    else if (!c->baseReady) { retUs = 5000u; retBranch = 3u; }
+    else if (c->penDesired && !c->hallPenDocked && (c->penTipDown || c->penPalmHoldTicks > 0u)) {
         c->lastActiveAt = now.QuadPart;
-        return 1000u;
+        retUs = 1000u; retBranch = 4u;
     }
-    if (c->touchActive) {
+    else if (c->touchActive) {
         c->lastActiveAt = now.QuadPart;
-        return 1500u;
+        retUs = 1500u; retBranch = 5u;
     }
-    if (c->penDesired && !c->hallPenDocked && c->fingerSubMask != 0u && c->fingerSubMask != 0x0Fu) {
+    else if (c->penDesired && !c->hallPenDocked && c->fingerSubMask != 0u && c->fingerSubMask != 0x0Fu) {
         c->lastActiveAt = now.QuadPart;
-        return 1000u;
+        retUs = 1000u; retBranch = 6u;
     }
-    if (c->penDesired && !c->hallPenDocked && (now.QuadPart - c->lastPenRfAt) < 20000000LL) {
+    else if (c->penDesired && !c->hallPenDocked && (now.QuadPart - c->lastPenRfAt) < 20000000LL) {
         c->lastActiveAt = now.QuadPart;
-        return 5000u;
+        retUs = 5000u; retBranch = 7u;
     }
-    if (c->lastActiveAt != 0LL) {
+    else if (c->lastActiveAt != 0LL) {
         LONGLONG idle100ns = now.QuadPart - c->lastActiveAt;
-        if (idle100ns >= 50000000LL) return 30000u; /* >=5s idle: 33Hz low-CPU poll */
-        if (idle100ns >= 15000000LL) return 16000u; /* >=1.5s idle: 62Hz warm-idle poll */
-        return 5000u;
+        if (idle100ns >= 50000000LL) { retUs = 40000u; retBranch = 8u; }
+        else if (idle100ns >= 15000000LL) { retUs = 20000u; retBranch = 9u; }
+        else { retUs = 8000u; retBranch = 10u; }
     }
-    return 25000u; /* boot idle before first touch */
+    else { retUs = 25000u; retBranch = 11u; }
+    t1 = KeQueryPerformanceCounter(NULL);
+    c->perf.lastStepTicks = t1.QuadPart - tStep0.QuadPart;
+    c->perf.totalStepTicks += c->perf.lastStepTicks;
+    c->perf.lastWaitUs = retUs;
+    c->perf.lastRetBranch = retBranch;
+    return retUs;
 }
 
 VOID DbyPoll(WDFTIMER t)
@@ -3608,6 +4087,17 @@ NTSTATUS DbyPrepare(WDFDEVICE dev, WDFCMRESLIST raw, WDFCMRESLIST xl)
     c->spiTx = (UCHAR *)ExAllocatePool2(POOL_FLAG_NON_PAGED, NVT_FW_TX_BLOCK + 64u, 'TXBD');
     c->spiRx = (UCHAR *)ExAllocatePool2(POOL_FLAG_NON_PAGED, NVT_FRAME_LEN_PEN + 64u, 'RXBD');
     if (!c->spiTx || !c->spiRx) return STATUS_INSUFFICIENT_RESOURCES;
+    {
+        LARGE_INTEGER freq;
+        ULONG cmd, cfg, m, n, d, dfs;
+        CHAR rm[160];
+        (VOID)KeQueryPerformanceCounter(&freq);
+        c->qpcFreq = freq.QuadPart;
+        ReadS0Rcg(c, &cmd, &cfg, &m, &n, &d, &dfs);
+        RtlStringCbPrintfA(rm, sizeof(rm), "v37 RCG0(0x11E010) boot: cmd=%08X cfg=%08X m=%08X n=%08X d=%08X dfs=%08X",
+            cmd, cfg, m, n, d, dfs);
+        DiagLog(rm);
+    }
 
     /* Map SPMI Arbiter v5 read-only Observer for PM8150 Volume Up (GPIO6) & Volume Down (PON RESIN) */
     c->apidPon = -1;

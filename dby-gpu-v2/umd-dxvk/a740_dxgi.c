@@ -79,7 +79,7 @@ HRESULT a740_sync_gpu_paced(A740D11Device *device, UINT run_ahead) {
     }
 
     if (!device->base.presentLockInit) {
-        if (device->base.pDev1) {
+        if (run_ahead > 0u && device->base.pDev1) {
             if (FAILED(DXVK_IDXGIVkInteropDevice1_FlushRenderingCommands(device->base.pDev1)))
                 ID3D11DeviceContext1_Flush(device->base.pCtx1);
         } else {
@@ -91,7 +91,7 @@ HRESULT a740_sync_gpu_paced(A740D11Device *device, UINT run_ahead) {
     EnterCriticalSection(&device->base.presentLock);
     if (!device->base.presentFenceReady || device->base.presentFenceDisabled ||
         !device->base.pPresentFence || !device->base.pCtx4) {
-        if (device->base.pDev1) {
+        if (run_ahead > 0u && device->base.pDev1) {
             if (FAILED(DXVK_IDXGIVkInteropDevice1_FlushRenderingCommands(device->base.pDev1)))
                 ID3D11DeviceContext1_Flush(device->base.pCtx1);
         } else {
@@ -103,9 +103,9 @@ HRESULT a740_sync_gpu_paced(A740D11Device *device, UINT run_ahead) {
 
     UINT64 sig_val = ++device->base.presentFenceValue;
     HRESULT hr = ID3D11DeviceContext4_Signal(device->base.pCtx4, device->base.pPresentFence, sig_val);
-    if (device->base.pDev1) {
-        /* 0x055I: Push DXVK's CS queue all the way into KMD RING[2] FIFO regardless of run_ahead
-         * so Bo->LastFence is stamped BEFORE pfnPresentCb hands the buffer to DWM or EngThread::Blt(). */
+    if (run_ahead > 0u && device->base.pDev1) {
+        /* Push DXVK's CS queue all the way into KMD RING[2] FIFO so Bo->LastFence is
+         * stamped BEFORE pfnPresentCb hands the buffer to DWM or EngThread::Blt(). */
         if (FAILED(DXVK_IDXGIVkInteropDevice1_FlushRenderingCommands(device->base.pDev1)))
             ID3D11DeviceContext1_Flush(device->base.pCtx1);
     } else {
@@ -1086,35 +1086,6 @@ static void dby_gop_present_primary(
     (void)device->base.KTCallbacks.pfnEscapeCb(device->base.pAdapter->hRTAdapter.handle, &cb);
 }
 
-/* 0x055A: app -> compositor handoff.  After pfnPresentCb accepted this presentable surface, tell
- * the KMD which allocation was handed to DWM: it stamps PresentedDwmSubmitSeq = g_DwmSubmitSeq
- * and RedirectedActive = 1, so this process's next WAIT_SCANOUT_IDLE (which Edge-on-GPU does send,
- * ~60/s, confirmed by g_WaitScanCallerNonDwm in 0x0559) enters EgWaitDwmComposeIdle (1.2).
- * KMD skips DWM's own presents (EgProcCurrentIsCompositor).  The escape is only a few hundred
- * bytes / no waiting; fire-and-forget, return value ignored. */
-#ifndef TOPAZGPU_NR_MARK_REDIRECTED
-#define TOPAZGPU_NR_MARK_REDIRECTED 0x1009u
-#endif
-static void a740_send_mark_redirected(A740D11Device *device, uint32_t alloc) {
-    if (!device || alloc == 0u || !device->base.pAdapter ||
-        !device->base.pAdapter->hRTAdapter.handle ||
-        !device->base.KTCallbacks.pfnEscapeCb)
-        return;
-    struct { uint32_t handle; uint32_t reserved; } req = { alloc, 0u };
-    struct topazgpu_escape esc;
-    memset(&esc, 0, sizeof(esc));
-    esc.magic = TOPAZGPU_ESC_MAGIC;
-    esc.nr    = TOPAZGPU_NR_MARK_REDIRECTED;
-    esc.size  = (uint32_t)sizeof(req);
-    memcpy(esc.data, &req, sizeof(req));
-    D3DDDICB_ESCAPE cb;
-    memset(&cb, 0, sizeof(cb));
-    cb.hDevice               = device->base.hRTDevice.handle;
-    cb.pPrivateDriverData    = &esc;
-    cb.PrivateDriverDataSize = sizeof(esc);
-    (void)device->base.KTCallbacks.pfnEscapeCb(device->base.pAdapter->hRTAdapter.handle, &cb);
-}
-
 /* =========================================================================
  * DXGI Present / Present1
  * ========================================================================= */
@@ -1208,15 +1179,6 @@ static HRESULT a740_dxgi_present_common(
         }
     } else {
         hr = a740_sync_gpu_paced(device, run_ahead);
-    }
-    /* 0x055I (R3): For redirected app surfaces, drain DXVK's submission queue into KMD
-     * AND publish MARK_REDIRECTED (causal watermark + DWM baseline) BEFORE pfnPresentCb
-     * wakes DWM, closing both the Node 2/Node 0 race and the baseline=K false-timeout window. */
-    if (SUCCEEDED(hr) && !is_primary_present &&
-        src->base.IsPresentable && src->base.hKMAllocation != 0u) {
-        if (run_ahead != 0u && device->base.pDev1)
-            (void)DXVK_IDXGIVkInteropDevice1_SyncSubmissionQueue(device->base.pDev1);
-        a740_send_mark_redirected(device, (uint32_t)src->base.hKMAllocation);
     }
     if (SUCCEEDED(hr) && device->base.pfnPresentCb) {
         if (device->base.presentLockInit)
@@ -1931,10 +1893,6 @@ HRESULT APIENTRY a740_dxgi_query_resource_residency(DXGI_DDI_ARG_QUERYRESOURCERE
 #define TOPAZGPU_NR_WAIT_SCANOUT_IDLE 0x1005u
 #endif
 
-/* 0x0557: The second argument is a WDDM allocation handle (res->base.hKMAllocation, a
- * D3DKMT_HANDLE), NOT the Turnip KMT global-share gem_bo.  The DBY KMD resolves it via
- * DxgkCbAcquireHandleData(DXGK_HANDLE_ALLOCATION) and waits until that allocation is no
- * longer scanned out / pending.  The parameter name and ABI are kept for compatibility. */
 void a740_wait_scanout_idle(A740D11Device *device, uint32_t gem_bo, uint32_t timeout_ms) {
     if (!device || gem_bo == 0u || !device->base.pAdapter ||
         !device->base.pAdapter->hRTAdapter.handle ||
@@ -1986,7 +1944,7 @@ HRESULT APIENTRY a740_dxgi_rotate_resource_identities(DXGI_DDI_ARG_ROTATE_RESOUR
     last->base.pViewList   = views;
     A740D11Resource *new_back = (A740D11Resource *)(uintptr_t)pArgs->pResources[0];
     if (new_back) {
-        new_back->needs_scanout_wait = (new_back->base.hKMAllocation != 0u) ? TRUE : FALSE;
+        new_back->needs_scanout_wait = (new_back->gem_bo != 0u) ? TRUE : FALSE;
         if (device->wsi_shell_mode && device->wsi_shell) {
             InterlockedExchange((volatile LONG *)&device->wsi_shell->current_slot, (LONG)new_back->wsi_slot);
         }
@@ -2358,19 +2316,6 @@ static BOOL dby_mpo3_commit_planes_mpo1(A740D11Device *device, const DXGI_DDI_AR
 }
 #endif
 
-/* 0x055G: Restore async run_ahead=1 for DWM MPO present now that 0x055E (node split) +
- * 0x055F (deferred paging / Segment 0 PT) + submission-queue barrier before DPIN are active.
- * DBY_DWM_FORCE_FULLSYNC=1 is a zero-reboot escape hatch back to 0x055D2b full sync. */
-static UINT a740_dwm_fullsync_override(UINT run_ahead) {
-    const char *e;
-    if (run_ahead == 0u)
-        return run_ahead;
-    e = getenv("DBY_DWM_FORCE_FULLSYNC");
-    if (e != NULL && e[0] == '1')
-        return 0u;
-    return run_ahead;
-}
-
 static UINT a740_dxgi_mpo_compute_run_ahead(A740D11Device *device, A740D11Resource *first_res) {
     /* 0x0541: Hard-cap run_ahead to 1 on 3+ buffer swapchains (0 on 2-buffer chains) to prevent
      * flooding the single GPU ring and doubling batch duration (b8Avg). */
@@ -2404,11 +2349,8 @@ HRESULT APIENTRY a740_dxgi_present_mpo(DXGI_DDI_ARG_PRESENTMULTIPLANEOVERLAY *pA
         InterlockedIncrement(&device->base.presentInFlight);
         BOOL async_dflp = (enabled_cnt == 1u && dby_can_direct_flip_async(device, first_res));
         UINT run_ahead = (async_dflp || enabled_cnt >= 2u) ? a740_dxgi_mpo_compute_run_ahead(device, first_res) : 0u;
-        run_ahead = a740_dwm_fullsync_override(run_ahead);   /* 0x055G: async default, env=1 fullsync */
         HRESULT hr = a740_sync_gpu_paced(device, run_ahead);
         if (SUCCEEDED(hr) && enabled_cnt == 1u && first_res) {
-            if (run_ahead != 0u && device->base.pDev1)
-                (void)DXVK_IDXGIVkInteropDevice1_SyncSubmissionQueue(device->base.pDev1);
             (void)dby_gpu_present_primary(device, first_res, TRUE, async_dflp);
         }
         if (SUCCEEDED(hr)) {
@@ -2490,11 +2432,8 @@ HRESULT APIENTRY a740_dxgi_present_mpo1(DXGI_DDI_ARG_PRESENTMULTIPLANEOVERLAY1 *
         if (enabled_cnt > 0u) {
             BOOL async_dflp = (enabled_cnt == 1u && dby_can_direct_flip_async(device, first_res));
             UINT run_ahead = (async_dflp || enabled_cnt >= 2u) ? a740_dxgi_mpo_compute_run_ahead(device, first_res) : 0u;
-            run_ahead = a740_dwm_fullsync_override(run_ahead);   /* 0x055G: async default, env=1 fullsync */
             hr = a740_sync_gpu_paced(device, run_ahead);
             if (SUCCEEDED(hr) && enabled_cnt == 1u && first_res) {
-                if (run_ahead != 0u && device->base.pDev1)
-                    (void)DXVK_IDXGIVkInteropDevice1_SyncSubmissionQueue(device->base.pDev1);
                 (void)dby_gpu_present_primary(device, first_res, TRUE, async_dflp);
             }
         }
@@ -2554,11 +2493,8 @@ HRESULT APIENTRY a740_dxgi_present_mpo1(DXGI_DDI_ARG_PRESENTMULTIPLANEOVERLAY1 *
         InterlockedIncrement(&device->base.presentInFlight);
         BOOL async_dflp = (enabled_cnt == 1u && dby_can_direct_flip_async(device, first_res));
         UINT run_ahead = (async_dflp || enabled_cnt >= 2u) ? a740_dxgi_mpo_compute_run_ahead(device, first_res) : 0u;
-        run_ahead = a740_dwm_fullsync_override(run_ahead);   /* 0x055G: async default, env=1 fullsync */
         HRESULT hr = a740_sync_gpu_paced(device, run_ahead);
         if (SUCCEEDED(hr) && enabled_cnt == 1u && first_res) {
-            if (run_ahead != 0u && device->base.pDev1)
-                (void)DXVK_IDXGIVkInteropDevice1_SyncSubmissionQueue(device->base.pDev1);
             (void)dby_gpu_present_primary(device, first_res, TRUE, async_dflp);
         }
         if (SUCCEEDED(hr)) {
